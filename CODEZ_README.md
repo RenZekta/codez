@@ -96,6 +96,7 @@ it on your machine, so:
 cd codex-rs
 cargo build --release -p codex-cli
 # binary will be at codex-rs/target/release/codez
+Place the codez.exe in desired folder, place there the `install.bat` from the repo folder, and run it as administrator to add codez to PATH. Or do it manually, this is optional.
 ```
 
 If you use the npm-wrapper distribution path instead, `codez-cli/` mirrors
