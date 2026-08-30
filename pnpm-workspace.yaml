@@ -1,5 +1,5 @@
 packages:
-  - codex-cli
+  - codez-cli
   - codex-rs/responses-api-proxy/npm
   - sdk/typescript
 

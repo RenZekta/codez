@@ -33,10 +33,10 @@ async fn cloud_list_only_allows_trusted_credential_destinations() -> Result<()> 
     )?;
 
     let command = || -> Result<assert_cmd::Command> {
-        let mut command = assert_cmd::Command::new(codex_utils_cargo_bin::cargo_bin("codex")?);
+        let mut command = assert_cmd::Command::new(codex_utils_cargo_bin::cargo_bin("codez")?);
         command
             .current_dir(codex_home.path())
-            .env("CODEX_HOME", codex_home.path())
+            .env("CODEZ_HOME", codex_home.path())
             .env_remove("CODEX_ACCESS_TOKEN")
             .env_remove("OPENAI_API_KEY")
             .env_remove("CODEX_CLOUD_TASKS_MODE")

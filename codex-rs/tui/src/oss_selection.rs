@@ -327,6 +327,12 @@ pub(crate) enum OssProviderDetection {
 }
 
 /// Probe local providers without suspending the interactive startup composer.
+// Codez: no longer called from the startup flow (see
+// `startup_orchestration.rs` - `--oss` always resolves straight to the
+// "codez-local" provider without probing ports or prompting). Kept
+// available/tested rather than deleted, in case a future opt-in flag wants
+// to bring back LM Studio / Ollama auto-detection.
+#[allow(dead_code)]
 pub(crate) async fn detect_oss_provider() -> OssProviderDetection {
     // These probes intentionally bypass proxy discovery because both targets are
     // hardcoded plaintext loopback endpoints. Preserve the legacy custom-CA fallback so an
@@ -362,6 +368,7 @@ pub(crate) async fn detect_oss_provider() -> OssProviderDetection {
 }
 
 /// Run the actionable provider picker after provider discovery requires a user decision.
+#[allow(dead_code)]
 pub(crate) async fn select_oss_provider(
     lmstudio_status: ProviderStatus,
     ollama_status: ProviderStatus,

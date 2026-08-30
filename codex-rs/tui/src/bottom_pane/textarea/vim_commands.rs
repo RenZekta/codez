@@ -13,7 +13,6 @@ use super::VimTextObject;
 use super::VimTextObjectScope;
 use super::vim::VimFindMotion;
 use crate::key_hint::KeyBindingListExt;
-use crate::vim_search::SearchQuery;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
@@ -39,13 +38,12 @@ pub(super) enum VimInsertPosition {
     OpenBelow,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) enum VimEditTarget {
     Character,
     Line,
     LineEnd,
     Motion(VimMotion),
-    Search(SearchQuery),
     TextObject {
         scope: VimTextObjectScope,
         object: VimTextObject,
@@ -59,7 +57,7 @@ pub(super) enum VimEditTarget {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) enum VimAction {
     Insert(VimInsertPosition),
     Delete(VimEditTarget),
@@ -121,7 +119,7 @@ impl TextArea {
             && !self.vim_commands.replaying
             && !self.vim_commands.pending_change.is_empty();
         let prior_len = self.text.len();
-        self.apply_vim_editor_action(action.clone());
+        self.apply_vim_editor_action(action);
         let changed = self.text.len() != prior_len;
         let deletion = matches!(
             action,
@@ -143,9 +141,9 @@ impl TextArea {
 
     pub(super) fn start_vim_edit(&mut self, action: VimAction) -> bool {
         let prior_len = self.text.len();
-        self.vim_commands.pending_change = vec![VimEdit::Editor(VimEditorEdit(action.clone()))];
+        self.vim_commands.pending_change = vec![VimEdit::Editor(VimEditorEdit(action))];
         self.vim_commands.changed = false;
-        if !self.apply_vim_editor_action(action.clone()) {
+        if !self.apply_vim_editor_action(action) {
             self.vim_commands.pending_change.clear();
             return false;
         }
@@ -182,7 +180,7 @@ impl TextArea {
 
     pub(crate) fn apply_vim_edit(&mut self, edit: &VimEdit) -> bool {
         match edit {
-            VimEdit::Editor(VimEditorEdit(action)) => self.apply_vim_editor_action(action.clone()),
+            VimEdit::Editor(VimEditorEdit(action)) => self.apply_vim_editor_action(*action),
             VimEdit::Text(text) => {
                 if self.vim_mode != VimMode::Insert {
                     return false;
@@ -195,7 +193,6 @@ impl TextArea {
 
     fn apply_vim_editor_action(&mut self, action: VimAction) -> bool {
         let prior_len = self.text.len();
-        let is_change = matches!(action, VimAction::Change(_));
         match action {
             VimAction::Insert(position) => {
                 match position {
@@ -226,7 +223,7 @@ impl TextArea {
                 self.vim_mode = VimMode::Insert;
             }
             VimAction::Delete(target) | VimAction::Change(target) => {
-                let operator = if !is_change {
+                let operator = if matches!(action, VimAction::Delete(_)) {
                     VimOperator::Delete
                 } else {
                     VimOperator::Change
@@ -257,11 +254,6 @@ impl TextArea {
                         }
                     }
                     VimEditTarget::Motion(motion) => self.apply_vim_operator(operator, motion),
-                    VimEditTarget::Search(query) => {
-                        if !self.apply_vim_search(&query, Some(operator)) {
-                            return false;
-                        }
-                    }
                     VimEditTarget::TextObject { scope, object } => {
                         let Some(range) = self.text_object_range(object, scope) else {
                             return false;
@@ -539,7 +531,7 @@ impl TextArea {
         self.set_cursor(self.first_non_blank_of_current_line());
     }
 
-    pub(super) fn is_vim_command_target(&self, position: usize) -> bool {
+    fn is_vim_command_target(&self, position: usize) -> bool {
         !self
             .elements
             .iter()

@@ -507,6 +507,20 @@ pub const DEFAULT_OLLAMA_PORT: u16 = 11434;
 pub const LMSTUDIO_OSS_PROVIDER_ID: &str = "lmstudio";
 pub const OLLAMA_OSS_PROVIDER_ID: &str = "ollama";
 
+/// Codez: the single, always-available local/custom OSS provider used by
+/// `--oss`. Unlike the upstream Codex flow, Codez never probes for or asks
+/// the user to pick between LM Studio / Ollama - it always talks to this one
+/// provider, whose `base_url` is taken from `--url` (or defaults to
+/// `http://localhost:1234/v1`) so it works with any OpenAI-compatible
+/// server, including llama.cpp's `llama-server`.
+pub const LOCAL_OSS_PROVIDER_ID: &str = "codez-local";
+
+/// Default base URL used when `--oss` is passed without an explicit `--url`.
+pub const DEFAULT_LOCAL_OSS_BASE_URL: &str = "http://localhost:1234/v1";
+
+/// Display name used for the Codez local OSS provider.
+pub const LOCAL_OSS_PROVIDER_NAME: &str = "Local Model";
+
 /// Built-in default provider list.
 pub fn built_in_model_providers(
     openai_base_url: Option<String>,

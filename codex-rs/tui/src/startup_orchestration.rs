@@ -34,8 +34,19 @@ pub(super) async fn run_main_inner(
             .push("web_search=\"live\"".to_string());
     }
 
-    // When using `--oss`, let the bootstrapper pick the model (defaulting to
-    // gpt-oss:20b) and ensure it is present locally. Also, force the built‑in
+    // Codez: when `--oss` is used, register the always-available
+    // "codez-local" provider from `--url`/`--api-key` before any config is
+    // loaded. This intentionally bypasses the upstream LM Studio / Ollama
+    // detection-and-selection screen and never auto-downloads a model - see
+    // `register_local_oss_provider_overrides` for details.
+    if cli.oss {
+        codex_utils_oss::register_local_oss_provider_overrides(
+            &mut cli.config_overrides.raw_overrides,
+            cli.shared.oss_url.as_deref(),
+            cli.shared.oss_api_key.as_deref(),
+        );
+    }
+
     let raw_overrides = cli.config_overrides.raw_overrides.clone();
     // `oss` model provider.
     let overrides_cli = codex_utils_cli::CliConfigOverrides { raw_overrides };
@@ -115,15 +126,14 @@ pub(super) async fn run_main_inner(
                 approval_policy,
                 sandbox_mode,
                 cwd: validation_cwd.map(AbsolutePathBuf::into_path_buf),
-                model_provider: cli
-                    .oss
-                    .then(|| {
-                        resolve_oss_provider(
-                            cli.oss_provider.as_deref(),
-                            &validation_bootstrap.config_toml,
-                        )
+                model_provider: cli.oss.then(|| {
+                    // Codez: same bypass as the main --oss resolution below -
+                    // no config-default lookup, always codez-local unless an
+                    // explicit --local-provider was given.
+                    cli.oss_provider.clone().unwrap_or_else(|| {
+                        codex_model_provider_info::LOCAL_OSS_PROVIDER_ID.to_string()
                     })
-                    .flatten(),
+                }),
                 bypass_hook_trust: cli.bypass_hook_trust.then_some(true),
                 additional_writable_roots: cli.add_dir.clone(),
                 ..Default::default()
@@ -247,75 +257,32 @@ pub(super) async fn run_main_inner(
         cwd.clone()
     };
 
-    let mut manually_selected_oss_provider = None;
+    // Codez: no interactive provider picker and nothing is ever persisted
+    // back to config.toml on the user's behalf - `--oss` always resolves
+    // deterministically from CLI flags alone.
+    let manually_selected_oss_provider: Option<String> = None;
     let model_provider_override = if cli.oss {
-        let bootstrap_config_with_cloud_config;
-        let config_toml_for_oss = if cli.oss_provider.is_none() {
-            // The first load intentionally skips cloud config so we can read
-            // auth/base-url settings needed to fetch the bundle. If OSS mode
-            // needs a default provider from config, reload with the bundle.
-            bootstrap_config_with_cloud_config = startup_draft
-                .run_until(load_bootstrap_config_or_exit(
-                    &codex_home,
-                    config_cwd.as_ref(),
-                    cli_kv_overrides.clone(),
-                    loader_overrides.clone(),
-                    strict_config,
-                    cloud_config_bundle.clone(),
-                ))
-                .await?;
-            &bootstrap_config_with_cloud_config.config_toml
-        } else {
-            bootstrap_config_toml
-        };
-
-        let resolved = resolve_oss_provider(cli.oss_provider.as_deref(), config_toml_for_oss);
-
-        if let Some(provider) = resolved {
-            Some(provider)
-        } else {
-            let selection = match startup_draft
-                .run_until(oss_selection::detect_oss_provider())
-                .await?
-            {
-                oss_selection::OssProviderDetection::AutoSelected(selection) => selection,
-                oss_selection::OssProviderDetection::NeedsSelection {
-                    lmstudio_status,
-                    ollama_status,
-                } => {
-                    startup_draft.flush_pending_events().await?;
-                    startup_draft
-                        .tui_mut()
-                        .with_restored(|| {
-                            oss_selection::select_oss_provider(lmstudio_status, ollama_status)
-                        })
-                        .await?
-                }
-            };
-            let provider = selection.provider;
-            if provider == "__CANCELLED__" {
-                return Err(std::io::Error::other(
-                    "OSS provider selection was cancelled by user",
-                ));
-            }
-            if selection.manually_selected {
-                manually_selected_oss_provider = Some(provider.clone());
-            }
-            Some(provider)
-        }
+        // Respect an explicit `--local-provider <id>` for backward
+        // compatibility, but never probe ports or show a selection screen.
+        // With no explicit provider, always use Codez's own
+        // "codez-local" provider (configured above from --url/--api-key).
+        Some(
+            cli.oss_provider
+                .clone()
+                .unwrap_or_else(|| codex_model_provider_info::LOCAL_OSS_PROVIDER_ID.to_string()),
+        )
     } else {
         None
     };
 
-    // When using `--oss`, let the bootstrapper pick the model based on selected provider
+    // Codez: `--oss` without `--model` uses the literal label "Local Model"
+    // rather than silently selecting (and trying to auto-download) any
+    // specific upstream model. The server behind --url decides which model
+    // actually answers.
     let model = if let Some(model) = &cli.model {
         Some(model.clone())
     } else if cli.oss {
-        // Use the provider from model_provider_override
-        model_provider_override
-            .as_ref()
-            .and_then(|provider_id| get_default_model_for_oss_provider(provider_id))
-            .map(std::borrow::ToOwned::to_owned)
+        Some(codex_model_provider_info::LOCAL_OSS_PROVIDER_NAME.to_string())
     } else {
         None // No model specified, will use the default.
     };
@@ -486,29 +453,9 @@ pub(super) async fn run_main_inner(
     let feedback_layer = feedback.logger_layer();
     let feedback_metadata_layer = feedback.metadata_layer();
 
-    if cli.oss && model_provider_override.is_some() {
-        // We're in the oss section, so provider_id should be Some
-        // Let's handle None case gracefully though just in case
-        let provider_id = match model_provider_override.as_ref() {
-            Some(id) => id,
-            None => {
-                error!("OSS provider unexpectedly not set when oss flag is used");
-                return Err(std::io::Error::other(
-                    "OSS provider not set but oss flag was used",
-                ));
-            }
-        };
-        startup_draft.flush_pending_events().await?;
-        startup_draft
-            .tui_mut()
-            .with_restored(|| async {
-                // Provider setup may print progress or block in an external downloader.
-                // Restore ordinary signal handling so Ctrl+C can interrupt that process.
-                crossterm::terminal::disable_raw_mode()?;
-                ensure_oss_provider_ready(provider_id, &config).await
-            })
-            .await?;
-    }
+    // Codez: never auto-download or "ensure ready" a model for --oss.
+    // The user's --url endpoint (llama.cpp, LM Studio, Ollama, or anything
+    // else OpenAI-compatible) is responsible for having a model loaded.
 
     let otel_logger_layer = otel.as_ref().and_then(|o| o.logger_layer());
 

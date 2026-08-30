@@ -1,0 +1,16 @@
+{
+  "name": "codez",
+  "version": "0.0.0-dev",
+  "description": "Codez CLI is a fork of OpenAI's Codex CLI, a coding agent that runs locally on your computer, with first-class support for any OpenAI-compatible local server (llama.cpp, LM Studio, Ollama, etc.) via --oss --url.",
+  "license": "Apache-2.0",
+  "bin": {
+    "codez": "bin/codez.js"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=16"
+  },
+  "files": [
+    "bin/codez.js"
+  ]
+}

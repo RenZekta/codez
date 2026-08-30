@@ -27,7 +27,7 @@ fn bazel_build_rejects_tampered_bundled_bwrap() {
     std::fs::create_dir(&resources).expect("package resource directory should be created");
 
     let sandbox_binary = package.path().join("codex-linux-sandbox");
-    std::fs::copy(env!("CARGO_BIN_EXE_codex-linux-sandbox"), &sandbox_binary)
+    std::fs::copy(env!("CARGO_BIN_EXE_codez-linux-sandbox"), &sandbox_binary)
         .expect("sandbox binary should be copied into the package");
 
     let bundled_bwrap = resources.join("bwrap");

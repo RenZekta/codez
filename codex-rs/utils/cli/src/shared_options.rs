@@ -31,6 +31,16 @@ pub struct SharedCliOptions {
     #[arg(long = "local-provider")]
     pub oss_provider: Option<String>,
 
+    /// Base URL of the OpenAI-compatible server to use with `--oss`
+    /// (e.g. llama.cpp's llama-server, LM Studio, Ollama, etc.).
+    /// Defaults to `http://localhost:1234/v1` when omitted.
+    #[arg(long = "url", value_name = "URL", requires = "oss")]
+    pub oss_url: Option<String>,
+
+    /// API key to send to the `--oss` / `--url` server, if it requires one.
+    #[arg(long = "api-key", value_name = "KEY", requires = "oss")]
+    pub oss_api_key: Option<String>,
+
     /// Layer $CODEX_HOME/<name>.config.toml on top of the base user config.
     #[arg(long = "profile", short = 'p')]
     pub config_profile_v2: Option<ProfileV2Name>,
@@ -97,6 +107,8 @@ impl SharedCliOptions {
             model,
             oss,
             oss_provider,
+            oss_url,
+            oss_api_key,
             config_profile_v2,
             sandbox_mode,
             auto_review,
@@ -110,6 +122,8 @@ impl SharedCliOptions {
             model: root_model,
             oss: root_oss,
             oss_provider: root_oss_provider,
+            oss_url: root_oss_url,
+            oss_api_key: root_oss_api_key,
             config_profile_v2: root_config_profile_v2,
             sandbox_mode: root_sandbox_mode,
             auto_review: root_auto_review,
@@ -127,6 +141,12 @@ impl SharedCliOptions {
         }
         if oss_provider.is_none() {
             oss_provider.clone_from(root_oss_provider);
+        }
+        if oss_url.is_none() {
+            oss_url.clone_from(root_oss_url);
+        }
+        if oss_api_key.is_none() {
+            oss_api_key.clone_from(root_oss_api_key);
         }
         if config_profile_v2.is_none() {
             config_profile_v2.clone_from(root_config_profile_v2);
@@ -164,6 +184,8 @@ impl SharedCliOptions {
             model,
             oss,
             oss_provider,
+            oss_url,
+            oss_api_key,
             config_profile_v2,
             sandbox_mode,
             auto_review,
@@ -181,6 +203,12 @@ impl SharedCliOptions {
         }
         if let Some(oss_provider) = oss_provider {
             self.oss_provider = Some(oss_provider);
+        }
+        if let Some(oss_url) = oss_url {
+            self.oss_url = Some(oss_url);
+        }
+        if let Some(oss_api_key) = oss_api_key {
+            self.oss_api_key = Some(oss_api_key);
         }
         if let Some(config_profile_v2) = config_profile_v2 {
             self.config_profile_v2 = Some(config_profile_v2);
