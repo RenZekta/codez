@@ -2,7 +2,6 @@
 use std::collections::HashMap;
 #[cfg(windows)]
 use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
 
 #[cfg(windows)]
@@ -10,16 +9,17 @@ use codex_protocol::config_types::WindowsSandboxLevel;
 #[cfg(windows)]
 use codex_protocol::models::PermissionProfile;
 #[cfg(windows)]
+use codex_protocol::sandbox::SandboxOverride;
+#[cfg(windows)]
 use codex_sandboxing::SandboxExecRequest;
 #[cfg(windows)]
 use codex_sandboxing::SandboxType;
 #[cfg(windows)]
 use codex_utils_path_uri::PathUri;
+use codex_utils_pty::Command;
 use pretty_assertions::assert_eq;
-#[cfg(windows)]
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 
 use super::drain_helper_stderr;
 use super::read_helper_response;
@@ -66,7 +66,7 @@ async fn noisy_failing_helper_preserves_exit_status_and_bounded_stderr() {
     let mut command = {
         let mut command = Command::new("sh");
         command.arg("-c").arg(
-            "printf 'expected helper diagnostic' >&2; i=0; while [ \"$i\" -lt 1024 ]; do printf '%0128d' 0 >&2; i=$((i + 1)); done; exit 7",
+            "printf 'expected helper diagnostic' >&2; i=0; while [ \"$i\" -lt 1024 ]; do printf '%0128d' 0 >&2; i=$((i + 1)); done; printf 'response before failure\\n'; exit 7",
         );
         command
     };
@@ -82,19 +82,21 @@ async fn noisy_failing_helper_preserves_exit_status_and_bounded_stderr() {
         command
             .arg("-NoProfile")
             .arg("-Command")
-            .arg("[Console]::Error.Write('expected helper diagnostic' + ('x' * 131072)); exit 7");
+            .arg("[Console]::Error.Write('expected helper diagnostic' + ('x' * 131072)); [Console]::Out.WriteLine('response before failure'); exit 7");
         command
     };
-    command.stdout(Stdio::null());
-    command.stderr(Stdio::piped());
-    command.kill_on_drop(true);
+    command.envs(std::env::vars_os());
     let mut child = command.spawn().expect("noisy helper process");
+    let stdout = child.stdout.take().expect("helper stdout");
     let stderr = drain_helper_stderr(&mut child);
 
-    let error = tokio::time::timeout(
-        Duration::from_secs(/*secs*/ 8),
-        reap_helper_after_response(child, stderr),
-    )
+    let error = tokio::time::timeout(Duration::from_secs(/*secs*/ 8), async {
+        read_helper_response(stdout).await?;
+        // Cleanup accepts the reply if it has to kill a helper that is slow to exit.
+        let status = child.wait().await.expect("noisy helper should exit");
+        assert_eq!(status.code(), Some(7));
+        reap_helper_after_response(child, stderr).await
+    })
     .await
     .expect("helper stderr must be drained during bounded cleanup")
     .expect_err("nonzero helper exit should fail after its stderr pipe fills");
@@ -114,7 +116,7 @@ async fn helper_stderr_is_drained_before_the_response() {
     let mut command = {
         let mut command = Command::new("sh");
         command.arg("-c").arg(
-            "printf 'expected pre-response diagnostic' >&2; i=0; while [ \"$i\" -lt 1024 ]; do printf '%0128d' 0 >&2; i=$((i + 1)); done; printf 'completed after noisy stderr\\n'",
+            "printf R; printf 'expected pre-response diagnostic' >&2; i=0; while [ \"$i\" -lt 1024 ]; do printf '%0128d' 0 >&2; i=$((i + 1)); done; printf 'completed after noisy stderr\\n'",
         );
         command
     };
@@ -128,15 +130,19 @@ async fn helper_stderr_is_drained_before_the_response() {
             .join("powershell.exe");
         let mut command = Command::new(powershell);
         command.arg("-NoProfile").arg("-Command").arg(
-            "[Console]::Error.Write('expected pre-response diagnostic' + ('x' * 131072)); [Console]::Out.WriteLine('completed after noisy stderr')",
+            "[Console]::Out.Write('R'); [Console]::Out.Flush(); [Console]::Error.Write('expected pre-response diagnostic' + ('x' * 131072)); [Console]::Out.WriteLine('completed after noisy stderr')",
         );
         command
     };
-    command.stdout(Stdio::piped());
-    command.stderr(Stdio::piped());
-    command.kill_on_drop(true);
+    command.envs(std::env::vars_os());
     let mut child = command.spawn().expect("noisy helper process");
-    let stdout = child.stdout.take().expect("helper stdout");
+    let mut stdout = child.stdout.take().expect("helper stdout");
+    // Start draining and timing the response only after the helper shell has started.
+    let ready = tokio::time::timeout(Duration::from_secs(/*secs*/ 8), stdout.read_u8())
+        .await
+        .expect("noisy helper should start")
+        .expect("helper readiness byte");
+    assert_eq!(ready, b'R');
     let stderr = drain_helper_stderr(&mut child);
 
     let response = tokio::time::timeout(
@@ -213,6 +219,7 @@ $handle = $file.SafeFileHandle.DangerousGetHandle().ToInt64()
         crate::sandboxed_file_open::open(
             command,
             PathUri::from_host_native_path(&path).expect("image path URI"),
+            crate::protocol::FsOpenMode::Read,
         ),
     )
     .await
@@ -235,6 +242,9 @@ fn powershell_command(script: &str, path: &Path) -> anyhow::Result<SandboxExecRe
     let cwd = PathUri::from_host_native_path(std::env::current_dir()?)?;
 
     Ok(SandboxExecRequest {
+        native_program: None,
+        attached_fds: Vec::new(),
+        sandbox_override: SandboxOverride::NoOverride,
         command: vec![
             powershell.to_string_lossy().into_owned(),
             "-NoProfile".to_string(),
@@ -254,7 +264,6 @@ fn powershell_command(script: &str, path: &Path) -> anyhow::Result<SandboxExecRe
         network_environment_id: None,
         sandbox: SandboxType::None,
         windows_sandbox_level: WindowsSandboxLevel::Disabled,
-        windows_sandbox_private_desktop: false,
         permission_profile: PermissionProfile::Disabled,
         arg0: None,
     })

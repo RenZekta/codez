@@ -5,7 +5,9 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use anyhow::Context;
+use anyhow::Error;
 use anyhow::Result;
+use codex_config::McpServerOAuthConfig;
 use codex_keyring_store::DefaultKeyringStore;
 use codex_keyring_store::KeyringStore;
 use oauth2::TokenResponse;
@@ -19,16 +21,19 @@ use tokio::time::timeout;
 use tracing::debug;
 use tracing::warn;
 
+use crate::oauth_client_credentials::OAuthClientCredentials;
+
 use super::OAuthPersistor;
 use super::OAuthPersistorInner;
 use super::StoredOAuthTokens;
 use super::WrappedOAuthTokenResponse;
 use super::compute_expires_at_millis;
+use super::expires_in_from_timestamp;
 use super::refresh_lock::RefreshCredentialLock;
 use super::token_needs_refresh;
 use super::validate_refresh_token_issuer;
 
-const REFRESH_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
+pub(super) const REFRESH_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 
 impl OAuthPersistor {
     pub(crate) async fn refresh_if_needed(&self) -> Result<()> {
@@ -150,13 +155,13 @@ impl OAuthPersistor {
                     });
                 }
             }
-            install_tokens_in_manager(&mut guard, &latest).await?;
+            install_tokens_in_manager(&mut guard, &latest, self.inner.oauth_config.as_ref())
+                .await?;
             *self.inner.last_credentials.lock().await = Some(latest);
             return Ok(());
         }
 
-        // Preserve RMCP's `AuthorizationRequired` marker only for credentials known to be
-        // unrefreshable. Network and provider failures below remain ordinary errors.
+        // Without a refresh token, authorization is required before contacting the provider.
         if !latest.has_refresh_token() {
             return Err(AuthError::AuthorizationRequired).with_context(|| {
                 format!(
@@ -173,11 +178,12 @@ impl OAuthPersistor {
         let metadata = guard
             .resolve_metadata()
             .await
+            .map_err(crate::perform_oauth_login::login_discovery_error)
             .context("failed to resolve OAuth metadata before using stored refresh credentials")?
             .metadata;
         validate_refresh_token_issuer(&metadata, &latest)?;
         guard.set_metadata(metadata);
-        install_tokens_in_manager(&mut guard, &latest)
+        install_tokens_in_manager(&mut guard, &latest, self.inner.oauth_config.as_ref())
             .await
             .context("failed to stage OAuth credentials for refresh")?;
         // The owned task prevents caller deadlines from canceling after possible token rotation;
@@ -192,8 +198,8 @@ impl OAuthPersistor {
                 refreshed_tokens(token_response, &latest, &self.inner)
             }
             Ok(Err(error @ AuthError::TokenRefreshRejected(_))) => {
-                // RMCP 3 distinguishes definitive refresh-token rejection from transient
-                // provider failures. Only a rejected token requires a fresh authorization.
+                // Definitive rejection requires authorization even if the access token has not
+                // expired yet. Other refresh failures below check actual access-token expiry.
                 warn!(
                     error = %error,
                     "MCP OAuth refresh token was rejected; reauthorization required"
@@ -210,22 +216,32 @@ impl OAuthPersistor {
                     error = %error,
                     "MCP OAuth provider refresh failed"
                 );
-                return Err(error).with_context(|| {
-                    format!(
-                        "failed to refresh OAuth tokens for server {}",
-                        self.inner.server_name
-                    )
-                });
+                let error = Error::new(error).context(format!(
+                    "failed to refresh OAuth tokens for server {}",
+                    self.inner.server_name
+                ));
+                return self
+                    .recover_after_failed_refresh(keyring_store, &mut guard, &latest, error)
+                    .await;
             }
             Err(_) => {
+                // The HTTP future records its own drop. Count the outer deadline separately
+                // so a single refresh never adds two requests to the denominator.
+                if let Some(metrics) = codex_otel::global() {
+                    let _ = metrics.counter("codex.mcp.oauth.refresh_timeout", /*inc*/ 1, &[]);
+                }
+                crate::oauth_refresh_telemetry::event(tokio::task::try_id(), "refresh_timeout");
                 warn!(
                     timeout_ms = refresh_request_timeout.as_millis(),
                     "MCP OAuth provider refresh timed out; the outcome is unknown and a later serialized retry is permitted"
                 );
-                anyhow::bail!(
+                let error = anyhow::anyhow!(
                     "timed out after {refresh_request_timeout:?} refreshing OAuth tokens for server {}",
                     self.inner.server_name
                 );
+                return self
+                    .recover_after_failed_refresh(keyring_store, &mut guard, &latest, error)
+                    .await;
             }
         };
 
@@ -237,16 +253,18 @@ impl OAuthPersistor {
         // TODO: Add a bounded persistence retry only if telemetry shows this is common; never
         // silently switch stores or continue with an unpersisted credential.
         debug!("persisting refreshed MCP OAuth credentials to the resolved store");
-        if let Err(error) =
-            self.inner
-                .credential_store
-                .save(keyring_store, &self.inner.server_name, &refreshed)
-        {
+        let result = self.inner.credential_store.save_with_refresh_telemetry(
+            keyring_store,
+            &self.inner.server_name,
+            Some(&latest),
+            &refreshed,
+            tokio::task::try_id(),
+        );
+        if let Err(error) = result {
             warn!(
-                error = %error,
                 "failed to persist refreshed MCP OAuth credentials; returning the error and restoring the previous in-process credentials"
             );
-            install_tokens_in_manager(&mut guard, &latest)
+            install_tokens_in_manager(&mut guard, &latest, self.inner.oauth_config.as_ref())
                 .await
                 .context(
                     "failed to restore previous OAuth credentials after refresh persistence failed",
@@ -257,7 +275,7 @@ impl OAuthPersistor {
         // This layer retains RMCP's legacy persistence hook. Install the same merged response
         // (including carried-forward refresh token/scopes) so that hook cannot overwrite durable
         // credentials with the provider's partial response.
-        install_tokens_in_manager(&mut guard, &refreshed)
+        install_tokens_in_manager(&mut guard, &refreshed, self.inner.oauth_config.as_ref())
             .await
             .context(
                 "refreshed OAuth tokens were persisted but could not be installed in the authorization manager",
@@ -267,19 +285,93 @@ impl OAuthPersistor {
         debug!("persisted refreshed MCP OAuth credentials and completed the transaction");
         Ok(())
     }
+
+    async fn recover_after_failed_refresh<K: KeyringStore + Clone + 'static>(
+        &self,
+        keyring_store: &K,
+        manager: &mut AuthorizationManager,
+        previous: &StoredOAuthTokens,
+        error: Error,
+    ) -> Result<()> {
+        // A failed proactive refresh does not require a new login while the access token is
+        // still valid. Use actual expiry, not the 30-second refresh buffer.
+        if !token_has_expired(previous.expires_at) {
+            return Err(error);
+        }
+
+        // Browser login can finish while the provider request is pending. Reread the pinned
+        // authority before prompting, and never delete or overwrite a replacement credential.
+        let replacement = self.inner.credential_store.load(
+            keyring_store,
+            &self.inner.server_name,
+            &self.inner.url,
+        )?;
+        if let Some(replacement) = replacement
+            && !token_has_expired(replacement.expires_at)
+            && !replacement.client_id.trim().is_empty()
+            && !replacement
+                .token_response
+                .0
+                .access_token()
+                .secret()
+                .trim()
+                .is_empty()
+        {
+            // Match the existing pre-refresh adoption rule: refresh credentials must remain
+            // bound to the issuer already validated for this authorization manager.
+            if replacement.has_refresh_token()
+                && (replacement.bound_issuer().is_none()
+                    || replacement.bound_issuer() != previous.bound_issuer())
+            {
+                return Err(AuthError::AuthorizationRequired).context(
+                    "replacement MCP OAuth refresh credentials do not match the validated issuer",
+                );
+            }
+            debug!("adopting new MCP OAuth credentials after a failed refresh");
+            install_tokens_in_manager(manager, &replacement, self.inner.oauth_config.as_ref())
+                .await?;
+            *self.inner.last_credentials.lock().await = Some(replacement);
+            return Ok(());
+        }
+
+        warn!("MCP OAuth access token is expired and refresh failed; reauthorization required");
+        // Keep AuthorizationRequired as the source so both startup classification and runtime
+        // tool-call recovery recognize it; retain the original failure as diagnostic context.
+        Err(Error::new(AuthError::AuthorizationRequired).context(error))
+    }
+}
+
+fn token_has_expired(expires_at: Option<u64>) -> bool {
+    expires_at.is_some_and(|expires_at| expires_in_from_timestamp(expires_at).is_none())
 }
 
 /// Installs tokens without resolving metadata again, so callers can pin the validated snapshot.
 pub(crate) async fn install_tokens_in_manager(
     authorization_manager: &mut AuthorizationManager,
     tokens: &StoredOAuthTokens,
+    oauth_config: Option<&McpServerOAuthConfig>,
+) -> Result<()> {
+    let credentials = OAuthClientCredentials::resolve(oauth_config)?;
+    credentials.validate_stored_client_id(&tokens.client_id)?;
+    stage_tokens_in_manager(authorization_manager, tokens).await?;
+    // TODO(stevenlee): Add an RMCP adoption API that atomically updates credentials, client ID,
+    // and private `current_scopes`; this path cannot synchronize RMCP's scope-upgrade state.
+    authorization_manager
+        .initialize_from_store()
+        .await
+        .context("failed to adopt refreshed OAuth tokens")?;
+    credentials.configure_for_refresh(authorization_manager, &tokens.url, &tokens.client_id)?;
+    Ok(())
+}
+
+pub(super) async fn stage_tokens_in_manager(
+    authorization_manager: &mut AuthorizationManager,
+    tokens: &StoredOAuthTokens,
 ) -> Result<()> {
     let store = InMemoryCredentialStore::new();
-    let token_response = tokens.token_response.0.clone();
-    let granted_scopes = token_response
-        .scopes()
-        .map(|scopes| scopes.iter().map(|scope| scope.to_string()).collect())
-        .unwrap_or_default();
+    let granted_scopes = tokens.granted_scopes();
+    // rmcp 3.12 omits scope by default. Preserve the provider's actual grant.
+    authorization_manager.set_refresh_scopes(granted_scopes.clone());
     let token_received_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -288,7 +380,7 @@ pub(crate) async fn install_tokens_in_manager(
         .save(
             StoredCredentials::new(
                 tokens.client_id.clone(),
-                Some(token_response),
+                Some(tokens.token_response.0.clone()),
                 granted_scopes,
                 token_received_at,
             )
@@ -298,12 +390,6 @@ pub(crate) async fn install_tokens_in_manager(
         .context("failed to stage OAuth tokens for authorization manager")?;
 
     authorization_manager.set_credential_store(store);
-    // TODO(stevenlee): Add an RMCP adoption API that atomically updates credentials, client ID,
-    // and private `current_scopes`; this path cannot synchronize RMCP's scope-upgrade state.
-    authorization_manager
-        .initialize_from_store()
-        .await
-        .context("failed to adopt refreshed OAuth tokens")?;
     Ok(())
 }
 
@@ -319,7 +405,7 @@ fn refreshed_tokens(
         token_response.set_scopes(previous.token_response.0.scopes().cloned());
     }
     StoredOAuthTokens {
-        server_name: inner.server_name.clone(),
+        server_name: inner.refreshed_server_name(Some(previous)),
         url: inner.url.clone(),
         issuer: previous.issuer.clone(),
         client_id: previous.client_id.clone(),

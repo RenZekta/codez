@@ -12,6 +12,7 @@ use codex_skills::SkillRootSnapshots;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_absolute_path::test_support::PathBufExt;
 use codex_utils_absolute_path::test_support::PathExt;
+use codex_utils_path_uri::PathUri;
 use codex_utils_plugins::PluginIdentity;
 use codex_utils_plugins::PluginSkillRoot;
 use codex_utils_plugins::SkillDiscoveryMode;
@@ -23,6 +24,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::Weak;
 use tempfile::TempDir;
 
 #[derive(Default)]
@@ -174,7 +176,10 @@ async fn skills_for_config_with_stack(
         config_layer_stack.clone(),
     );
     skills_service
-        .snapshot_for_config(&skills_input, Some(Arc::clone(&LOCAL_FS)))
+        .snapshot_for_config(
+            &skills_input,
+            Some(&codex_exec_server::FileSystemEnvironmentAccessor::unrestricted(&LOCAL_FS)),
+        )
         .await
         .outcome()
         .clone()
@@ -205,6 +210,96 @@ async fn skills_for_config_reuses_cache_for_same_effective_config() {
         skills_for_config_with_stack(&skills_service, &cwd, &config_layer_stack, &[]).await;
     assert_eq!(outcome2.errors, outcome1.errors);
     assert_eq!(outcome2.skills, outcome1.skills);
+}
+
+#[tokio::test]
+async fn skills_for_config_bounds_plugin_generations_and_preserves_live_snapshots() {
+    let codex_home = tempfile::tempdir().expect("tempdir");
+    let cwd = tempfile::tempdir().expect("tempdir");
+    let skill_path = write_plugin_skill(
+        &codex_home,
+        "test",
+        "sample",
+        "search",
+        "search",
+        "initial description",
+    );
+    let plugin_root = plugin_skill_root_for_skill_path(&skill_path, "sample@test", "sample");
+    let base_input = HostSkillsLoadInput::new(
+        cwd.path().abs(),
+        vec![plugin_root],
+        config_stack(&codex_home, "[skills.bundled]\nenabled = false\n"),
+    );
+    let skills_service = HostSkillsService::new(
+        codex_home.path().abs(),
+        /*bundled_skills_enabled*/ false,
+    );
+    let mut generations = Vec::new();
+    let mut recent = None;
+    let mut held_snapshot = None;
+    let mut held_skills = Vec::new();
+
+    // Reloads allocate new handles even when roots repeat, as they do after a rollback.
+    for generation in 0..CONFIG_SKILLS_CACHE_CAPACITY + 2 {
+        fs::write(
+            &skill_path,
+            format!("---\nname: search\ndescription: generation {generation}\n---\n\n# Body\n"),
+        )
+        .expect("write updated skill");
+        let owner = Arc::new(TestPluginSkillSnapshotCache::default());
+        generations.push(Arc::downgrade(&owner));
+        let input = base_input
+            .clone()
+            .with_plugin_skill_snapshots(Some(SkillRootSnapshots::new(owner)));
+        let snapshot = skills_service
+            .snapshot_for_config(
+                &input,
+                Some(&codex_exec_server::FileSystemEnvironmentAccessor::unrestricted(&LOCAL_FS)),
+            )
+            .await;
+
+        if generation == 0 {
+            recent = Some((input, snapshot));
+        } else if generation == 1 {
+            held_skills = snapshot.outcome().skills.clone();
+            held_snapshot = Some(snapshot);
+        }
+        if generation == CONFIG_SKILLS_CACHE_CAPACITY - 1 {
+            let (input, snapshot) = recent.as_ref().expect("first generation");
+            let reused = skills_service
+                .snapshot_for_config(
+                    input,
+                    Some(
+                        &codex_exec_server::FileSystemEnvironmentAccessor::unrestricted(&LOCAL_FS),
+                    ),
+                )
+                .await;
+            assert!(std::ptr::eq(snapshot.outcome(), reused.outcome()));
+        }
+    }
+    drop(recent);
+
+    let retained_generations = generations
+        .iter()
+        .enumerate()
+        .filter_map(|(generation, owner)| owner.upgrade().map(|_| generation))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        retained_generations,
+        std::iter::once(/*value*/ 0)
+            .chain(3..CONFIG_SKILLS_CACHE_CAPACITY + 2)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        held_snapshot
+            .expect("evicted live snapshot")
+            .outcome()
+            .skills,
+        held_skills
+    );
+
+    skills_service.clear_cache();
+    assert_eq!(generations.iter().filter_map(Weak::upgrade).count(), 0);
 }
 
 #[tokio::test]
@@ -267,7 +362,10 @@ async fn snapshot_for_config_merges_extension_host_and_legacy_plugin_roots() {
     );
 
     let snapshot = skills_service
-        .snapshot_for_config(&input, Some(Arc::clone(&LOCAL_FS)))
+        .snapshot_for_config(
+            &input,
+            Some(&codex_exec_server::FileSystemEnvironmentAccessor::unrestricted(&LOCAL_FS)),
+        )
         .await;
     let skills = snapshot
         .outcome()
@@ -327,9 +425,11 @@ async fn snapshot_for_config_preserves_host_precedence_for_symlinked_plugin_root
             interface: None,
             dependencies: None,
             policy: None,
-            path_to_skills_md: dunce::canonicalize(plugin_skill_path)
-                .expect("canonical plugin skill path")
-                .abs(),
+            path_to_skills_md: PathUri::from_abs_path(
+                &dunce::canonicalize(plugin_skill_path)
+                    .expect("canonical plugin skill path")
+                    .abs()
+            ),
             scope: SkillScope::User,
             plugin_id: None,
             remote_plugin_id: None,
@@ -429,7 +529,10 @@ async fn skills_for_config_refreshes_cache_when_remote_plugin_id_changes() {
     )
     .with_plugin_skill_snapshots(Some(test_plugin_skill_snapshots()));
     let plugin_snapshot = skills_service
-        .snapshot_for_config(&plugin_input, Some(Arc::clone(&LOCAL_FS)))
+        .snapshot_for_config(
+            &plugin_input,
+            Some(&codex_exec_server::FileSystemEnvironmentAccessor::unrestricted(&LOCAL_FS)),
+        )
         .await;
     fs::write(
         &skill_path,
@@ -647,13 +750,9 @@ async fn skills_for_config_disables_plugin_skills_by_name() {
         .expect("skill path should canonicalize")
         .abs();
 
-    assert_eq!(skill.path_to_skills_md, skill_path);
+    assert_eq!(skill.path_to_skills_md, PathUri::from_abs_path(&skill_path));
     assert!(outcome.disabled_paths.contains(&skill.path_to_skills_md));
-    assert!(
-        outcome
-            .implicit_skill_for_doc_path(&skill.path_to_skills_md)
-            .is_none()
-    );
+    assert!(outcome.implicit_skill_for_doc_path(&skill_path).is_none());
 }
 
 #[tokio::test]
@@ -717,10 +816,40 @@ async fn skills_for_cwd_loads_repo_and_user_roots_with_local_fs() {
     assert!(loaded_names.contains("repo-skill"));
     let other_file_system: Arc<dyn codex_exec_server::ExecutorFileSystem> =
         Arc::new(codex_exec_server::LocalFileSystem::unsandboxed());
+    let other_access = FileSystemEnvironmentAccessor::unrestricted(&other_file_system);
     let other_snapshot = skills_service
-        .snapshot_for_config(&skills_input, Some(other_file_system))
+        .snapshot_for_config(&skills_input, Some(&other_access))
         .await;
     assert!(!std::ptr::eq(snapshot.outcome(), other_snapshot.outcome()));
+    let outcome = other_snapshot.outcome();
+    let repo_skill = outcome
+        .skills
+        .iter()
+        .find(|skill| skill.name == "repo-skill")
+        .unwrap();
+    let repo_skill_path = repo_skill.path_to_skills_md.to_abs_path().unwrap();
+    assert_eq!(
+        outcome.implicit_skill_for_doc_path(&repo_skill_path),
+        Some(repo_skill)
+    );
+    assert_eq!(
+        outcome.implicit_skill_for_scripts_dir(&repo_skill_path.parent().unwrap().join("scripts")),
+        Some(repo_skill)
+    );
+    let remote_snapshot = skills_service
+        .snapshot_for_config(
+            &skills_input.with_environment_id("remote"),
+            Some(&other_access),
+        )
+        .await;
+    let remote_outcome = remote_snapshot.outcome();
+    for skill in &remote_outcome.skills {
+        assert_eq!(
+            remote_outcome
+                .implicit_skill_for_doc_path(&skill.path_to_skills_md.to_abs_path().unwrap()),
+            (skill.scope != SkillScope::Repo).then_some(skill)
+        );
+    }
 }
 
 #[tokio::test]
@@ -814,6 +943,51 @@ async fn skills_for_config_excludes_bundled_skills_when_disabled_in_config() {
 }
 
 #[tokio::test]
+async fn invalidated_multi_cwd_request_cannot_repopulate_current_cache() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd_a = tempfile::tempdir().unwrap();
+    let cwd_b = tempfile::tempdir().unwrap();
+    write_user_skill(&home, "first", "first-skill", "first");
+    let stack = ConfigLayerStack::default();
+    let input_a = HostSkillsLoadInput::new(cwd_a.path().abs(), Vec::new(), stack.clone());
+    let input_b = HostSkillsLoadInput::new(cwd_b.path().abs(), Vec::new(), stack);
+    let service = HostSkillsService::new(home.path().abs(), /*bundled_skills_enabled*/ false);
+    service.set_extra_roots(vec![home.path().abs().join("skills")]);
+    let request = service.for_request();
+    request
+        .snapshot_for_cwd(
+            &input_a,
+            /*force_reload*/ false,
+            Some(Arc::clone(&LOCAL_FS)),
+        )
+        .await;
+    write_user_skill(&home, "late", "late-skill", "late");
+    service.clear_cache();
+    request
+        .snapshot_for_cwd(
+            &input_b,
+            /*force_reload*/ false,
+            Some(Arc::clone(&LOCAL_FS)),
+        )
+        .await;
+    let fresh = service
+        .for_request()
+        .snapshot_for_cwd(
+            &input_b,
+            /*force_reload*/ false,
+            Some(Arc::clone(&LOCAL_FS)),
+        )
+        .await;
+    assert!(
+        fresh
+            .outcome()
+            .skills
+            .iter()
+            .any(|skill| skill.name == "late-skill")
+    );
+}
+
+#[tokio::test]
 async fn skills_for_cwd_uses_cached_result_until_force_reload() {
     let codex_home = tempfile::tempdir().expect("tempdir");
     let cwd = tempfile::tempdir().expect("tempdir");
@@ -828,8 +1002,9 @@ async fn skills_for_cwd_uses_cached_result_until_force_reload() {
         .clone()
         .with_plugin_skill_snapshots(Some(test_plugin_skill_snapshots()));
     let request = skills_service.for_request();
+    let access = codex_exec_server::FileSystemEnvironmentAccessor::unrestricted(&LOCAL_FS);
     let (config_snapshot, snapshot_a) = tokio::join!(
-        skills_service.snapshot_for_config(&config_input, Some(Arc::clone(&LOCAL_FS))),
+        skills_service.snapshot_for_config(&config_input, Some(&access)),
         request.snapshot_for_cwd(
             &base_input,
             /*force_reload*/ false,
@@ -930,4 +1105,111 @@ async fn skills_for_config_ignores_cwd_cache_when_session_flags_reenable_skill()
         .find(|skill| skill.name == "demo-skill")
         .expect("demo skill should be discovered");
     assert_eq!(child_outcome.is_skill_enabled(child_skill), true);
+}
+
+#[tokio::test]
+async fn review_agent_prefers_only_a_loadable_hosted_skill_and_preserves_local_opt_outs() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let service = HostSkillsService::new(home.path().abs(), /*bundled_skills_enabled*/ true);
+    let stack = config_stack(&home, "");
+    let path = write_plugin_skill(
+        &home,
+        "openai-curated-remote",
+        "review-agent",
+        "review-agent",
+        "review-agent",
+        "hosted",
+    );
+    let mut root = plugin_skill_root_for_skill_path(
+        &path,
+        "review-agent@openai-curated-remote",
+        "review-agent",
+    );
+    root.plugin_identity.remote_plugin_id = Some("plugins_6b0f3db8fa94819183ad2c18318fcd06".into());
+    let agents = path.parent().unwrap().join("agents");
+    fs::create_dir_all(&agents).unwrap();
+    fs::write(
+        agents.join("openai.yaml"),
+        "policy:\n  allow_implicit_invocation: false\n",
+    )
+    .unwrap();
+    let reviews = |outcome: &SkillLoadOutcome| {
+        outcome
+            .skills
+            .iter()
+            .filter(|s| s.name.ends_with("review-agent"))
+            .map(|s| (s.name.clone(), outcome.is_skill_enabled(s)))
+            .collect::<Vec<_>>()
+    };
+    let bundled = skills_for_config_with_stack(&service, &cwd, &stack, &[]).await;
+    assert_eq!(reviews(&bundled), vec![("review-agent".to_string(), true)]);
+    let mut impersonator = root.clone();
+    impersonator.plugin_identity.remote_plugin_id = Some("plugins_other".into());
+    let untrusted = skills_for_config_with_stack(&service, &cwd, &stack, &[impersonator]).await;
+    assert_eq!(reviews(&untrusted), reviews(&bundled));
+    let hosted =
+        skills_for_config_with_stack(&service, &cwd, &stack, std::slice::from_ref(&root)).await;
+    assert_eq!(
+        reviews(&hosted),
+        vec![("review-agent:review-agent".to_string(), true)]
+    );
+    let original = bundled
+        .skills
+        .iter()
+        .find(|s| s.name == "review-agent")
+        .unwrap();
+    let legacy = original.path_to_skills_md.to_abs_path().unwrap();
+    let opt_outs = [
+        name_toggle_config("review-agent", /*enabled*/ false),
+        path_toggle_config(legacy.as_path(), /*enabled*/ false),
+    ]
+    .map(|config| config_stack(&home, &config));
+    for config in &opt_outs {
+        let disabled =
+            skills_for_config_with_stack(&service, &cwd, config, std::slice::from_ref(&root)).await;
+        assert_eq!(
+            reviews(&disabled),
+            vec![("review-agent".to_string(), false)]
+        );
+    }
+    let disabled = config_stack(
+        &home,
+        &name_toggle_config("review-agent:review-agent", /*enabled*/ false),
+    );
+    let outcome =
+        skills_for_config_with_stack(&service, &cwd, &disabled, std::slice::from_ref(&root)).await;
+    assert_eq!(
+        reviews(&outcome),
+        vec![("review-agent:review-agent".to_string(), false)]
+    );
+
+    let mut other = root.clone();
+    other.plugin_identity.plugin_id = "review-agent@another-marketplace".to_string();
+    let outcome = skills_for_config_with_stack(&service, &cwd, &stack, &[other]).await;
+    assert_eq!(reviews(&outcome).len(), 2);
+
+    // A timeout can leave the bundled skill out of the scan while the hosted copy loads.
+    let backup = home.path().join("bundled.md");
+    fs::rename(&legacy, &backup).unwrap();
+    service.clear_cache();
+    let hosted_only =
+        skills_for_config_with_stack(&service, &cwd, &stack, std::slice::from_ref(&root)).await;
+    assert_eq!(reviews(&hosted_only), reviews(&hosted));
+    for config in &opt_outs {
+        let disabled =
+            skills_for_config_with_stack(&service, &cwd, config, std::slice::from_ref(&root)).await;
+        assert_eq!(reviews(&disabled), Vec::new());
+    }
+    fs::rename(backup, legacy).unwrap();
+
+    fs::remove_file(agents.join("openai.yaml")).unwrap();
+    service.clear_cache();
+    let implicit =
+        skills_for_config_with_stack(&service, &cwd, &stack, std::slice::from_ref(&root)).await;
+    assert_eq!(reviews(&implicit), reviews(&bundled));
+    fs::write(&path, "invalid skill").unwrap();
+    service.clear_cache();
+    let outcome = skills_for_config_with_stack(&service, &cwd, &stack, &[root]).await;
+    assert_eq!(reviews(&outcome), reviews(&bundled));
 }

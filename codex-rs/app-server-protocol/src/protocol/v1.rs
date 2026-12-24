@@ -44,6 +44,14 @@ pub struct ClientInfo {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct InitializeCapabilities {
+    /// Present `humanCommand` approvals to a person and return only a one-time decision.
+    /// Requires `experimentalApi`. Pending requests can be replayed to compatible clients.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required_human_approval: bool,
+    /// Use explicit gateway OAuth login instead of automatic browser authorization.
+    /// Applies to this app-server's gateway runtime; later connections cannot undo it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_gateway_oauth: bool,
     /// Opt into receiving experimental API methods and fields.
     #[serde(default)]
     pub experimental_api: bool,
@@ -141,7 +149,7 @@ pub struct ApplyPatchApprovalParams {
     /// Use to correlate this with [codex_protocol::protocol::PatchApplyBeginEvent]
     /// and [codex_protocol::protocol::PatchApplyEndEvent].
     pub call_id: String,
-    pub file_changes: HashMap<PathBuf, FileChange>,
+    pub file_changes: HashMap<String, FileChange>,
     /// Optional explanatory reason (e.g. request for extra write access).
     pub reason: Option<String>,
     /// When set, the agent is asking the user to allow writes under this root

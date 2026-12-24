@@ -1,12 +1,10 @@
-use crate::codex_thread::GuardianRootMessage;
-use crate::context::GuardianReviewEvidence;
 use crate::function_tool::FunctionCallError;
-use crate::guardian::guardian_truncate_text;
 use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::parse_arguments;
+use crate::tools::handlers::request_user_input_spec::MESSAGE_USER_NAMESPACE;
 use crate::tools::handlers::request_user_input_spec::REQUEST_USER_INPUT_TOOL_NAME;
 use crate::tools::handlers::request_user_input_spec::RequestUserInputToolArgs;
 use crate::tools::handlers::request_user_input_spec::create_request_user_input_tool;
@@ -25,22 +23,16 @@ pub struct RequestUserInputHandler {
     pub available_modes: Vec<ModeKind>,
 }
 
-const MAX_GUARDIAN_USER_INPUT_ANSWERS: usize = 8;
-const MAX_GUARDIAN_USER_INPUT_TOKENS: usize = 900;
-
 impl ToolExecutor<ToolInvocation> for RequestUserInputHandler {
     fn tool_name(&self) -> ToolName {
-        ToolName::plain(REQUEST_USER_INPUT_TOOL_NAME)
+        ToolName::namespaced(MESSAGE_USER_NAMESPACE, REQUEST_USER_INPUT_TOOL_NAME)
     }
 
     fn spec(&self) -> ToolSpec {
         create_request_user_input_tool(request_user_input_tool_description(&self.available_modes))
     }
 
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(self.handle_call(invocation))
     }
 }
@@ -52,11 +44,12 @@ impl RequestUserInputHandler {
     ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
         let ToolInvocation {
             session,
-            turn,
+            step_context,
             call_id,
             payload,
             ..
         } = invocation;
+        let turn = step_context.turn.clone();
 
         let arguments = match payload {
             ToolPayload::Function { arguments } => arguments,
@@ -67,7 +60,7 @@ impl RequestUserInputHandler {
             }
         };
 
-        if turn.session_source.is_non_root_agent() {
+        if turn.root_capabilities_restricted {
             return Err(FunctionCallError::RespondToModel(
                 "request_user_input can only be used by the root thread".to_string(),
             ));
@@ -86,9 +79,10 @@ impl RequestUserInputHandler {
             is_blocking: mode == ModeKind::Plan,
             auto_resolution_ms: None,
         };
-        let questions = args.questions.clone();
+        // Retain answers even while an older checkpoint needs compatibility review.
+        let verify = turn.config.features.enabled(Feature::GuardianApproval);
         let response = session
-            .request_user_input(turn.as_ref(), call_id.clone(), args)
+            .prompt_user(turn.as_ref(), call_id.into(), args, verify)
             .await
             .ok_or_else(|| {
                 FunctionCallError::RespondToModel(format!(
@@ -101,47 +95,6 @@ impl RequestUserInputHandler {
                 "failed to serialize {REQUEST_USER_INPUT_TOOL_NAME} response: {err}"
             ))
         })?;
-        let user_input = questions
-            .iter()
-            .filter_map(|question| {
-                let response = response.answers.get(&question.id)?;
-                let answers = response
-                    .answers
-                    .iter()
-                    .filter(|answer| !answer.trim().is_empty())
-                    .take(MAX_GUARDIAN_USER_INPUT_ANSWERS)
-                    .cloned()
-                    .collect::<Vec<_>>();
-                if answers.is_empty() {
-                    return None;
-                }
-                let mut question_text = question.question.clone();
-                for option in question
-                    .options
-                    .iter()
-                    .flatten()
-                    .filter(|option| response.answers.contains(&option.label))
-                    .take(MAX_GUARDIAN_USER_INPUT_ANSWERS)
-                {
-                    question_text.push_str(&format!("\n{}: {}", option.label, option.description));
-                }
-                Some(format!(
-                    "{}{}",
-                    GuardianRootMessage::Assistant(question_text).render(),
-                    GuardianRootMessage::User(answers.join("\n")).render()
-                ))
-            })
-            .take(MAX_GUARDIAN_USER_INPUT_ANSWERS)
-            .collect::<String>();
-        if !user_input.is_empty() && turn.config.features.enabled(Feature::GuardianApproval) {
-            let fragment = guardian_truncate_text(&user_input, MAX_GUARDIAN_USER_INPUT_TOKENS).0;
-            session
-                .services
-                .thread_extension_data
-                .get_or_init(GuardianReviewEvidence::default)
-                .record_user_input(&call_id, fragment);
-        }
-
         Ok(boxed_tool_output(FunctionToolOutput::from_text(
             content,
             /*success*/ Some(true),

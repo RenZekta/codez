@@ -26,7 +26,7 @@ use std::ops::Range;
 #[derive(Debug, Default)]
 pub(super) struct VimSearch {
     input: Option<Box<SearchInput>>,
-    last: SearchQuery,
+    pub(super) last: SearchQuery,
 }
 
 /// Footer query editor, boxed by its owning textarea to keep the draft and query independent.
@@ -97,6 +97,7 @@ impl TextArea {
     }
     pub(crate) fn cancel_vim_search(&mut self) -> bool {
         self.vim_search.input.take().is_some_and(|_| {
+            self.vim_commands.counts = Default::default();
             self.vim_pending = VimPending::None;
             true
         })
@@ -115,7 +116,7 @@ impl TextArea {
         {
             return None;
         }
-        let keys = &self.vim_search_keymap;
+        let keys = &self.keymap.vim_search;
         [
             (&keys.forward, Start(SearchDirection::Forward)),
             (&keys.backward, Start(SearchDirection::Backward)),
@@ -133,9 +134,13 @@ impl TextArea {
                     self.vim_pending = VimPending::None;
                     return true;
                 }
+                (KeyCode::Backspace, KeyModifiers::NONE) if input.editor.is_empty() => {
+                    self.vim_pending = VimPending::None;
+                    return true;
+                }
                 (KeyCode::Enter, KeyModifiers::NONE) => {}
                 _ => {
-                    input.editor.input_with_keymap(event, &self.editor_keymap);
+                    input.editor.input_with_keymap(event, &self.keymap.editor);
                     self.vim_search.input = Some(input);
                     return true;
                 }

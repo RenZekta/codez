@@ -2,8 +2,9 @@
 
 import argparse
 import os
-from pathlib import Path
 import subprocess
+import sys
+from pathlib import Path
 
 
 def main() -> None:
@@ -29,13 +30,12 @@ def main() -> None:
     args = parser.parse_args()
 
     workspace_root = Path(__file__).resolve().parents[2]
-    schema_root = args.schema_root or workspace_root / "app-server-protocol" / "schema"
+    repository_schema_root = workspace_root / "app-server-protocol" / "schema"
+    schema_root = args.schema_root or repository_schema_root
 
     env = os.environ.copy()
     env["CODEX_APP_SERVER_SCHEMA_ROOT"] = str(schema_root)
-    env["CODEX_APP_SERVER_SCHEMA_EXPERIMENTAL"] = (
-        "1" if args.experimental else "0"
-    )
+    env["CODEX_APP_SERVER_SCHEMA_EXPERIMENTAL"] = "1" if args.experimental else "0"
     if args.prettier:
         env["CODEX_APP_SERVER_SCHEMA_PRETTIER"] = str(args.prettier)
 
@@ -55,6 +55,30 @@ def main() -> None:
         env=env,
         check=True,
     )
+
+    # Scratch exports and experimental-only bundles do not update checked-in SDK code.
+    if (
+        not args.experimental
+        and schema_root.resolve() == repository_schema_root.resolve()
+    ):
+        sdk_root = workspace_root.parent / "sdk" / "python"
+        subprocess.run(
+            [
+                sys.executable,
+                str(workspace_root / "scripts" / "run_locked_python_tool.py"),
+                "--project",
+                str(sdk_root),
+                "--only-group",
+                "test",
+                "python",
+                str(sdk_root / "scripts" / "update_sdk_artifacts.py"),
+                "generate-types",
+                "--schema-dir",
+                str(schema_root / "json"),
+            ],
+            cwd=workspace_root,
+            check=True,
+        )
 
 
 if __name__ == "__main__":

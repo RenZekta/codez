@@ -1,15 +1,18 @@
 use std::collections::HashMap;
-use std::hash::Hash;
-use std::hash::Hasher;
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::RwLock;
-use std::sync::Weak;
 
 use codex_config::ConfigLayerStack;
 use codex_config::SkillConfigRules;
 use codex_config::bundled_skills_enabled_from_stack;
 use codex_config::skill_config_rules_from_stack;
+use codex_exec_server::EnvironmentAccess;
+use codex_exec_server::EnvironmentAccessKey;
 use codex_exec_server::ExecutorFileSystem;
+use codex_exec_server::FileSystemEnvironmentAccessor;
+use codex_exec_server::LOCAL_ENVIRONMENT_ID;
 use codex_exec_server::LOCAL_FS;
 use codex_protocol::protocol::Product;
 use codex_protocol::protocol::SkillScope;
@@ -30,6 +33,7 @@ use codex_skills::install_system_skills;
 
 use crate::HostSkillsSnapshot;
 use crate::SkillLoadOutcome;
+use crate::host_roots::EmptyRemoteRootsCache;
 use crate::host_roots::resolve_skill_roots;
 use crate::loader::HostSkillRoot;
 use crate::loader::HostSkillRootSnapshot;
@@ -37,9 +41,23 @@ use crate::loader::MAX_CONCURRENT_ROOT_SCANS;
 use crate::loader::load_and_merge_host_skill_roots;
 use crate::loader::load_and_merge_host_skill_roots_with_request_snapshots;
 
+const CONFIG_SKILLS_CACHE_CAPACITY: usize = 32;
+
+struct ConfigSkillsCacheEntry {
+    key: ConfigSkillsCacheKey,
+    snapshot: Arc<OnceCell<HostSkillsSnapshot>>,
+}
+
+#[derive(Default)]
+struct SkillsCache {
+    by_cwd: RwLock<HashMap<AbsolutePathBuf, HostSkillsSnapshot>>,
+    by_config: RwLock<VecDeque<ConfigSkillsCacheEntry>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct HostSkillsLoadInput {
     cwd: AbsolutePathBuf,
+    implicit_repository_skills: bool,
     effective_skill_roots: Vec<PluginSkillRoot>,
     config_layer_stack: ConfigLayerStack,
     plugin_skill_snapshots: Option<SkillRootSnapshots<PluginSkillRoot>>,
@@ -53,10 +71,25 @@ impl HostSkillsLoadInput {
     ) -> Self {
         Self {
             cwd,
+            implicit_repository_skills: true,
             effective_skill_roots,
             config_layer_stack,
             plugin_skill_snapshots: None,
         }
+    }
+
+    /// Retains the turn's configuration and plugin selection for a new repository location.
+    pub fn for_cwd(&self, cwd: AbsolutePathBuf) -> Self {
+        Self {
+            cwd,
+            ..self.clone()
+        }
+    }
+
+    /// Host implicit command attribution only runs for the local environment.
+    pub fn with_environment_id(mut self, environment_id: &str) -> Self {
+        self.implicit_repository_skills = environment_id == LOCAL_ENVIRONMENT_ID;
+        self
     }
 
     /// Attaches plugin skill snapshots parsed during plugin loading, when available.
@@ -76,8 +109,8 @@ pub struct HostSkillsService {
     codex_home: AbsolutePathBuf,
     restriction_product: Option<Product>,
     extra_roots: RwLock<Vec<AbsolutePathBuf>>,
-    cache_by_cwd: RwLock<HashMap<AbsolutePathBuf, HostSkillsSnapshot>>,
-    cache_by_config: RwLock<HashMap<ConfigSkillsCacheKey, Arc<OnceCell<HostSkillsSnapshot>>>>,
+    cache: RwLock<Arc<SkillsCache>>,
+    empty_remote_roots: Mutex<EmptyRemoteRootsCache>,
     // Shared across cwds so root scheduling cannot multiply per-root I/O fanout.
     root_scan_slots: Arc<Semaphore>,
 }
@@ -88,6 +121,7 @@ pub(crate) type RequestSkillRootSnapshots =
 /// Shares host-root scans between workspaces for the lifetime of one request.
 pub struct HostSkillsRequest<'a> {
     service: &'a HostSkillsService,
+    cache: Arc<SkillsCache>,
     root_snapshots: RequestSkillRootSnapshots,
 }
 
@@ -98,11 +132,15 @@ impl HostSkillsRequest<'_> {
         force_reload: bool,
         fs: Option<Arc<dyn ExecutorFileSystem>>,
     ) -> HostSkillsSnapshot {
+        let repository = fs.as_ref().map(FileSystemEnvironmentAccessor::unrestricted);
         self.service
             .snapshot_for_cwd_with_root_snapshots(
+                &self.cache,
                 input,
                 force_reload,
-                fs,
+                repository
+                    .as_ref()
+                    .map(|access| access as &dyn EnvironmentAccess),
                 Some(&self.root_snapshots),
             )
             .await
@@ -123,8 +161,8 @@ impl HostSkillsService {
             codex_home,
             restriction_product,
             extra_roots: RwLock::new(Vec::new()),
-            cache_by_cwd: RwLock::new(HashMap::new()),
-            cache_by_config: RwLock::new(HashMap::new()),
+            cache: RwLock::default(),
+            empty_remote_roots: Mutex::default(),
             root_scan_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_ROOT_SCANS)),
         };
         // The cache is shared by every process using this CODEX_HOME. Disabled services filter
@@ -139,6 +177,7 @@ impl HostSkillsService {
     pub fn for_request(&self) -> HostSkillsRequest<'_> {
         HostSkillsRequest {
             service: self,
+            cache: self.cache(),
             root_snapshots: RwLock::new(HashMap::new()),
         }
     }
@@ -160,33 +199,64 @@ impl HostSkillsService {
     /// This path uses a cache keyed by the effective skill-relevant config state rather than just
     /// cwd so role-local and session-local skill overrides cannot bleed across sessions that happen
     /// to share a directory.
+    pub async fn snapshot_for_config(
+        &self,
+        input: &HostSkillsLoadInput,
+        repository: Option<&dyn EnvironmentAccess>,
+    ) -> HostSkillsSnapshot {
+        self.snapshot_for_config_with_project_markers(input, repository, repository)
+            .await
+    }
+
+    /// Load repository skills with current access and marker metadata from the same executor.
+    /// Unrestricted marker checks preserve hidden repository boundaries and run only on watch misses.
+    pub async fn snapshot_for_config_on_executor(
+        &self,
+        input: &HostSkillsLoadInput,
+        repository: Option<(&Arc<dyn ExecutorFileSystem>, &dyn EnvironmentAccess)>,
+    ) -> HostSkillsSnapshot {
+        let project_markers = repository
+            .map(|(file_system, _)| FileSystemEnvironmentAccessor::unrestricted(file_system));
+        self.snapshot_for_config_with_project_markers(
+            input,
+            repository.map(|(_, access)| access),
+            project_markers
+                .as_ref()
+                .map(|access| access as &dyn EnvironmentAccess),
+        )
+        .await
+    }
+
     #[instrument(
         name = "skills_for_config",
         level = "info",
         skip_all,
         fields(otel.name = "skills_for_config")
     )]
-    pub async fn snapshot_for_config(
+    async fn snapshot_for_config_with_project_markers(
         &self,
         input: &HostSkillsLoadInput,
-        fs: Option<Arc<dyn ExecutorFileSystem>>,
+        repository: Option<&dyn EnvironmentAccess>,
+        project_markers: Option<&dyn EnvironmentAccess>,
     ) -> HostSkillsSnapshot {
-        let roots = self.skill_roots_for_config(input, fs).await;
+        let cache = self.cache();
+        // User and plugin roots retain host authority independently of the selected executor.
+        let host = FileSystemEnvironmentAccessor::unrestricted(&LOCAL_FS);
+        let roots = self
+            .skill_roots_for_config(
+                input,
+                repository,
+                project_markers,
+                &host,
+                Some(&self.empty_remote_roots),
+            )
+            .await;
         let skill_config_rules = skill_config_rules_from_stack(&input.config_layer_stack);
-        let cache_key = config_skills_cache_key(
-            &roots,
-            &skill_config_rules,
-            input.plugin_skill_snapshots.as_ref(),
-        );
-        if let Some(snapshot) = self.cached_snapshot_for_config(&cache_key) {
-            return snapshot;
-        }
-
         self.snapshot_for_skill_roots(
+            &cache,
             input,
             roots,
             &skill_config_rules,
-            cache_key,
             /*force_reload*/ false,
             /*request_root_snapshots*/ None,
         )
@@ -202,29 +272,43 @@ impl HostSkillsService {
         input: &HostSkillsLoadInput,
         fs: Arc<dyn ExecutorFileSystem>,
     ) -> Vec<AbsolutePathBuf> {
-        self.skill_roots_for_config(input, Some(fs))
-            .await
-            .into_iter()
-            .filter(|root| root.plugin_identity().is_none() && root.scope != SkillScope::System)
-            .map(|root| root.path)
-            .collect()
+        let repository = FileSystemEnvironmentAccessor::unrestricted(&fs);
+        let host = FileSystemEnvironmentAccessor::unrestricted(&LOCAL_FS);
+        self.skill_roots_for_config(
+            input,
+            Some(&repository),
+            Some(&repository),
+            &host,
+            /*empty_remote_roots*/ None,
+        )
+        .await
+        .into_iter()
+        .filter(|root| root.plugin_identity().is_none() && root.scope != SkillScope::System)
+        .map(|root| root.path)
+        .collect()
     }
 
-    async fn skill_roots_for_config(
+    async fn skill_roots_for_config<'a>(
         &self,
         input: &HostSkillsLoadInput,
-        fs: Option<Arc<dyn ExecutorFileSystem>>,
-    ) -> Vec<HostSkillRoot> {
+        repository: Option<&'a dyn EnvironmentAccess>,
+        project_markers: Option<&dyn EnvironmentAccess>,
+        host: &'a dyn EnvironmentAccess,
+        empty_remote_roots: Option<&Mutex<EmptyRemoteRootsCache>>,
+    ) -> Vec<HostSkillRoot<'a>> {
         let bundled_skills_enabled = bundled_skills_enabled_from_stack(&input.config_layer_stack);
         if bundled_skills_enabled {
             self.ensure_system_skills_installed();
         }
         let mut roots = resolve_skill_roots(
-            fs,
+            repository,
+            host,
             &input.config_layer_stack,
             &input.cwd,
+            project_markers,
             input.effective_skill_roots.clone(),
             self.extra_roots(),
+            empty_remote_roots,
         )
         .await;
         if !bundled_skills_enabled {
@@ -235,30 +319,46 @@ impl HostSkillsService {
 
     async fn snapshot_for_cwd_with_root_snapshots(
         &self,
+        cache: &SkillsCache,
         input: &HostSkillsLoadInput,
         force_reload: bool,
-        fs: Option<Arc<dyn ExecutorFileSystem>>,
+        repository: Option<&dyn EnvironmentAccess>,
         request_root_snapshots: Option<&RequestSkillRootSnapshots>,
     ) -> HostSkillsSnapshot {
         let bundled_skills_enabled = bundled_skills_enabled_from_stack(&input.config_layer_stack);
         if bundled_skills_enabled {
             self.ensure_system_skills_installed();
         }
-        let use_cwd_cache = fs.is_some();
+        let host = FileSystemEnvironmentAccessor::unrestricted(&LOCAL_FS);
+        let use_cwd_cache = repository.is_some();
         let cache_snapshot_by_cwd = use_cwd_cache && input.effective_skill_roots.is_empty();
         if cache_snapshot_by_cwd
             && !force_reload
-            && let Some(snapshot) = self.cached_snapshot_for_cwd(&input.cwd)
+            && let Some(snapshot) = cache
+                .by_cwd
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&input.cwd)
+                .cloned()
         {
             return snapshot;
         }
 
+        if force_reload {
+            self.empty_remote_roots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
         let mut roots = resolve_skill_roots(
-            fs.clone(),
+            repository,
+            &host,
             &input.config_layer_stack,
             &input.cwd,
+            repository,
             input.effective_skill_roots.clone(),
             self.extra_roots(),
+            Some(&self.empty_remote_roots),
         )
         .await;
         if !bundled_skills_enabled {
@@ -266,16 +366,11 @@ impl HostSkillsService {
         }
         let skill_config_rules = skill_config_rules_from_stack(&input.config_layer_stack);
         let snapshot = if use_cwd_cache {
-            let cache_key = config_skills_cache_key(
-                &roots,
-                &skill_config_rules,
-                input.plugin_skill_snapshots.as_ref(),
-            );
             self.snapshot_for_skill_roots(
+                cache,
                 input,
                 roots,
                 &skill_config_rules,
-                cache_key,
                 force_reload,
                 request_root_snapshots,
             )
@@ -287,8 +382,8 @@ impl HostSkillsService {
             ))
         };
         if cache_snapshot_by_cwd {
-            let mut cache = self
-                .cache_by_cwd
+            let mut cache = cache
+                .by_cwd
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             cache.insert(input.cwd.clone(), snapshot.clone());
@@ -298,29 +393,34 @@ impl HostSkillsService {
 
     async fn snapshot_for_skill_roots(
         &self,
+        cache: &SkillsCache,
         input: &HostSkillsLoadInput,
-        roots: Vec<HostSkillRoot>,
+        roots: Vec<HostSkillRoot<'_>>,
         skill_config_rules: &SkillConfigRules,
-        cache_key: ConfigSkillsCacheKey,
         force_reload: bool,
         request_root_snapshots: Option<&RequestSkillRootSnapshots>,
     ) -> HostSkillsSnapshot {
+        let cache_key = config_skills_cache_key(&roots, skill_config_rules, input);
         let snapshot_cell = {
-            let mut cache = self
-                .cache_by_config
+            let mut cache = cache
+                .by_config
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if force_reload {
-                let snapshot_cell = Arc::new(OnceCell::new());
-                cache.insert(cache_key, Arc::clone(&snapshot_cell));
-                snapshot_cell
-            } else {
-                Arc::clone(
-                    cache
-                        .entry(cache_key)
-                        .or_insert_with(|| Arc::new(OnceCell::new())),
-                )
-            }
+            let snapshot_cell = cache
+                .iter()
+                .position(|entry| entry.key == cache_key)
+                .and_then(|index| cache.remove(index))
+                .filter(|_| !force_reload)
+                .map(|entry| entry.snapshot)
+                .unwrap_or_else(|| Arc::new(OnceCell::new()));
+            cache.push_front(ConfigSkillsCacheEntry {
+                key: cache_key,
+                snapshot: Arc::clone(&snapshot_cell),
+            });
+            // Keys retain parsed plugin generations; eviction releases obsolete catalogs while
+            // callers and in-flight loads keep their own snapshots alive.
+            cache.truncate(CONFIG_SKILLS_CACHE_CAPACITY);
+            snapshot_cell
         };
 
         snapshot_cell
@@ -343,16 +443,22 @@ impl HostSkillsService {
     async fn build_skill_outcome(
         &self,
         input: &HostSkillsLoadInput,
-        roots: Vec<HostSkillRoot>,
+        roots: Vec<HostSkillRoot<'_>>,
         skill_config_rules: &SkillConfigRules,
         request_root_snapshots: Option<&RequestSkillRootSnapshots>,
     ) -> SkillLoadOutcome {
+        let accessors = roots
+            .iter()
+            .filter(|root| input.implicit_repository_skills || root.scope != SkillScope::Repo)
+            .map(|root| root.file_system)
+            .collect::<Vec<_>>();
         let outcome = load_and_merge_host_skill_roots_with_request_snapshots(
             roots,
             &self.root_scan_slots,
             self.restriction_product,
             input.plugin_skill_snapshots.as_ref(),
             request_root_snapshots,
+            skill_config_rules,
         )
         .await;
         let disabled_paths = skill_config_rules.resolve_disabled_paths(
@@ -361,54 +467,43 @@ impl HostSkillsService {
                 .iter()
                 .map(|skill| (skill.name.as_str(), &skill.path_to_skills_md)),
         );
-        outcome.with_disabled_paths(disabled_paths)
+        outcome
+            .with_disabled_paths(disabled_paths, &accessors)
+            .await
     }
 
     pub fn clear_cache(&self) {
-        let cleared_cwd = {
-            let mut cache = self
-                .cache_by_cwd
+        self.empty_remote_roots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        // In-flight reads keep their old cache. They cannot populate the replacement.
+        let old_cache = std::mem::take(
+            &mut *self
+                .cache
                 .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let cleared = cache.len();
-            cache.clear();
-            cleared
-        };
-        let cleared_config = {
-            let mut cache = self
-                .cache_by_config
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let cleared = cache.len();
-            cache.clear();
-            cleared
-        };
-        let cleared = cleared_cwd + cleared_config;
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let cleared = old_cache
+            .by_cwd
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+            + old_cache
+                .by_config
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len();
         info!("skills cache cleared ({cleared} entries)");
     }
 
-    fn cached_snapshot_for_cwd(&self, cwd: &AbsolutePathBuf) -> Option<HostSkillsSnapshot> {
-        match self.cache_by_cwd.read() {
-            Ok(cache) => cache.get(cwd).cloned(),
-            Err(err) => err.into_inner().get(cwd).cloned(),
-        }
-    }
-
-    fn cached_snapshot_for_config(
-        &self,
-        cache_key: &ConfigSkillsCacheKey,
-    ) -> Option<HostSkillsSnapshot> {
-        match self.cache_by_config.read() {
-            Ok(cache) => cache
-                .get(cache_key)
-                .and_then(|snapshot| snapshot.get())
-                .cloned(),
-            Err(err) => err
-                .into_inner()
-                .get(cache_key)
-                .and_then(|snapshot| snapshot.get())
-                .cloned(),
-        }
+    fn cache(&self) -> Arc<SkillsCache> {
+        Arc::clone(
+            &self
+                .cache
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     fn extra_roots(&self) -> Vec<AbsolutePathBuf> {
@@ -431,10 +526,11 @@ impl SkillRootLoader<PluginSkillRoot> for HostSkillsService {
         request: SkillRootLoadRequest<PluginSkillRoot>,
     ) -> SkillLoadFuture<'_, LoadedSkills> {
         Box::pin(async move {
+            let host = FileSystemEnvironmentAccessor::unrestricted(&LOCAL_FS);
             let roots = request
                 .roots
                 .into_iter()
-                .map(|root| HostSkillRoot::plugin(root, Arc::clone(&LOCAL_FS)))
+                .map(|root| HostSkillRoot::plugin(root, &host))
                 .collect();
             let outcome = load_and_merge_host_skill_roots(
                 roots,
@@ -454,6 +550,7 @@ impl SkillRootLoader<PluginSkillRoot> for HostSkillsService {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ConfigSkillsCacheKey {
     roots: Vec<ConfigSkillRootCacheKey>,
+    implicit_repository_skills: bool,
     skill_config_rules: SkillConfigRules,
     plugin_skill_snapshots: Option<SkillRootSnapshots<PluginSkillRoot>>,
 }
@@ -464,41 +561,27 @@ pub(crate) struct ConfigSkillRootCacheKey {
     scope_rank: u8,
     plugin_identity: Option<PluginIdentity>,
     plugin_namespace: Option<String>,
-    file_system: FileSystemIdentity,
-}
-
-#[derive(Debug, Clone)]
-struct FileSystemIdentity(Weak<dyn ExecutorFileSystem>);
-
-impl PartialEq for FileSystemIdentity {
-    fn eq(&self, other: &Self) -> bool {
-        Weak::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Eq for FileSystemIdentity {}
-
-impl Hash for FileSystemIdentity {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        (self.0.as_ptr() as *const ()).hash(state);
-    }
+    access: EnvironmentAccessKey,
 }
 
 fn config_skills_cache_key(
-    roots: &[HostSkillRoot],
+    roots: &[HostSkillRoot<'_>],
     skill_config_rules: &SkillConfigRules,
-    plugin_skill_snapshots: Option<&SkillRootSnapshots<PluginSkillRoot>>,
+    input: &HostSkillsLoadInput,
 ) -> ConfigSkillsCacheKey {
     ConfigSkillsCacheKey {
         roots: roots.iter().map(config_skill_root_cache_key).collect(),
+        implicit_repository_skills: input.implicit_repository_skills,
         skill_config_rules: skill_config_rules.clone(),
-        plugin_skill_snapshots: plugin_skill_snapshots
+        plugin_skill_snapshots: input
+            .plugin_skill_snapshots
+            .as_ref()
             .filter(|_| roots.iter().any(|root| root.plugin_identity().is_some()))
             .cloned(),
     }
 }
 
-pub(crate) fn config_skill_root_cache_key(root: &HostSkillRoot) -> ConfigSkillRootCacheKey {
+pub(crate) fn config_skill_root_cache_key(root: &HostSkillRoot<'_>) -> ConfigSkillRootCacheKey {
     let scope_rank = match root.scope {
         SkillScope::Repo => 0,
         SkillScope::User => 1,
@@ -510,7 +593,7 @@ pub(crate) fn config_skill_root_cache_key(root: &HostSkillRoot) -> ConfigSkillRo
         scope_rank,
         plugin_identity: root.plugin_identity().cloned(),
         plugin_namespace: root.plugin_namespace().map(str::to_string),
-        file_system: FileSystemIdentity(Arc::downgrade(&root.file_system)),
+        access: root.file_system.cache_key(),
     }
 }
 

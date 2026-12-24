@@ -2,10 +2,15 @@ use anyhow::Context;
 use anyhow::Result;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
+use app_test_support::create_request_user_input_sse_response;
+use codex_app_server_protocol::ApprovalsReviewer;
+use codex_app_server_protocol::AskForApproval;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::JSONRPCErrorError;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ServerRequest;
+use codex_app_server_protocol::ThreadReadParams;
+use codex_app_server_protocol::ThreadReadResponse;
 use codex_app_server_protocol::ThreadSettingsUpdateParams;
 use codex_app_server_protocol::ThreadSettingsUpdateResponse;
 use codex_app_server_protocol::ThreadSettingsUpdatedNotification;
@@ -19,12 +24,14 @@ use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::UserInput;
+use codex_exec_server::CreateDirectoryOptions;
 use codex_features::Feature;
 use codex_models_manager::bundled_models_response;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::openai_models::ModelsResponse;
 use codex_protocol::openai_models::ReasoningEffort;
 use core_test_support::responses;
+use core_test_support::skip_if_wine_exec;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::json;
@@ -43,6 +50,118 @@ enum UpdateScenario {
     Future,
     Current,
     Rejected,
+}
+
+/// Environment updates take effect at their requested scope without enabling model switching.
+#[test_case("turn/settings/update", [false, true, false]; "later steps only")]
+#[test_case("thread/settings/update", [false, false, true]; "future turns only")]
+#[tokio::test]
+async fn environment_settings_updates_use_the_requested_scope(
+    method: &str,
+    expected_new_cwd: [bool; 3],
+) -> Result<()> {
+    let server = responses::start_mock_server().await;
+    let requests = responses::mount_sse_sequence(
+        &server,
+        vec![
+            create_request_user_input_sse_response("pause")?,
+            responses::sse_completed("after-update"),
+            responses::sse_completed("next-turn"),
+        ],
+    )
+    .await;
+    let codex_home = TempDir::new()?;
+    mock_config(codex_home.path(), &server.uri())?.write(codex_home.path())?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized_with_timeout(DEFAULT_TIMEOUT)
+        .await?;
+    let original_cwd = app.auto_env()?.selection().cwd.clone();
+    let new_cwd = original_cwd.join("settings-environment")?;
+    app.auto_env()?
+        .environment()
+        .get_filesystem()
+        .create_directory(
+            &new_cwd,
+            CreateDirectoryOptions {
+                recursive: false,
+                follow_symlinks: true,
+            },
+            /*sandbox*/ None,
+        )
+        .await?;
+    let mut environment = app.auto_env_params()?;
+    environment.cwd = new_cwd.clone().into();
+    let thread_request = app
+        .send_thread_start_request_with_auto_env(ThreadStartParams::default())
+        .await?;
+    let ThreadStartResponse { thread, .. } = app.read_response(thread_request).await?;
+    let turn_id = start_turn(&mut app, &thread.id).await?;
+    let request = timeout(DEFAULT_TIMEOUT, app.read_stream_until_request_message()).await??;
+    let ServerRequest::ToolRequestUserInput { request_id, .. } = request else {
+        anyhow::bail!("expected paused turn, received {request:?}");
+    };
+
+    let mut update = json!({"threadId": thread.id, "environments": [environment]});
+    if method == "turn/settings/update" {
+        update["turnId"] = json!(turn_id);
+    }
+    let mut invalid_update = update.clone();
+    invalid_update["environments"][0]["environmentId"] = json!("missing");
+    let invalid_id = app.send_request(method, Some(invalid_update)).await?;
+    let rejected = app
+        .read_stream_until_error_message(RequestId::Integer(invalid_id))
+        .await?;
+    assert_eq!(
+        rejected.error,
+        JSONRPCErrorError {
+            code: -32600,
+            message: "unknown turn environment id `missing`".to_string(),
+            data: None,
+        }
+    );
+    let update_id = app.send_request(method, Some(update)).await?;
+    let result: Value = app.read_response(update_id).await?;
+    if method == "turn/settings/update" {
+        assert_eq!(result, json!({"status": "applied"}));
+    } else {
+        assert_eq!(result, json!({}));
+        let updated: ThreadSettingsUpdatedNotification =
+            app.read_notification("thread/settings/updated").await?;
+        assert_eq!(
+            serde_json::to_value(updated.thread_settings.environments)?,
+            json!([{
+                "environmentId": environment.environment_id,
+                "cwd": environment.cwd,
+                "runtimeWorkspaceRoots": [new_cwd.inferred_native_path_string()],
+            }])
+        );
+    }
+    app.send_response(
+        request_id,
+        json!({"answers": {"confirm_path": {"answers": ["Yes (Recommended)"]}}}),
+    )
+    .await?;
+    let _: TurnCompletedNotification = app.read_notification("turn/completed").await?;
+    start_turn(&mut app, &thread.id).await?;
+    let _: TurnCompletedNotification = app.read_notification("turn/completed").await?;
+
+    let original_cwd = format!("<cwd>{}</cwd>", original_cwd.inferred_native_path_string());
+    let new_cwd = format!("<cwd>{}</cwd>", new_cwd.inferred_native_path_string());
+    let visible_cwds = requests
+        .requests()
+        .iter()
+        .map(|request| {
+            request
+                .message_input_texts("user")
+                .into_iter()
+                .rfind(|text| text.contains(&new_cwd) || text.contains(&original_cwd))
+                .expect("model request should include a working directory")
+                .contains(&new_cwd)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(visible_cwds, expected_new_cwd);
+    Ok(())
 }
 
 #[test_case(UpdateScenario::Future; "future-only A A B")]
@@ -132,6 +251,7 @@ async fn settings_updates_report_results_and_preserve_the_target_on_saved_thread
         effort: Some(ReasoningEffort::High),
         summary: Some(ReasoningSummary::Detailed),
         service_tier: Some(Some("priority".to_string())),
+        ..Default::default()
     };
     match scenario {
         UpdateScenario::Future => {
@@ -307,6 +427,7 @@ async fn turn_settings_update_reports_unavailable_without_starting_or_changing_a
     let update = TurnSettingsUpdateParams {
         thread_id: thread.id.clone(),
         turn_id: "never-started".to_string(),
+        environments: Some(Vec::new()),
         model: Some(MODEL_B.to_string()),
         ..Default::default()
     };
@@ -349,6 +470,14 @@ async fn turn_settings_update_reports_unavailable_without_starting_or_changing_a
         requests.single_request().body_json()["model"],
         Value::String(MODEL_A.to_string())
     );
+    let read_id = app
+        .send_thread_read_request(ThreadReadParams {
+            thread_id: thread.id,
+            include_turns: false,
+        })
+        .await?;
+    let read: ThreadReadResponse = app.read_response(read_id).await?;
+    assert_eq!(read.thread.environments, thread.environments);
     Ok(())
 }
 
@@ -418,6 +547,121 @@ async fn disabled_turn_settings_update_reports_rejection_without_changing_future
     Ok(())
 }
 
+#[test_case(ApprovalsReviewer::User, ApprovalsReviewer::AutoReview; "enable auto review")]
+#[test_case(ApprovalsReviewer::AutoReview, ApprovalsReviewer::User; "disable auto review")]
+#[tokio::test]
+async fn live_reviewer_updates_route_approvals_without_changing_future_turns(
+    initial: ApprovalsReviewer,
+    updated: ApprovalsReviewer,
+) -> Result<()> {
+    skip_if_wine_exec!(Ok(()), "command approval requires host-native paths");
+
+    let server = responses::start_mock_server().await;
+    let mut replies = vec![responses::sse(vec![
+        responses::ev_function_call(
+            "pause-turn",
+            "request_user_input",
+            &json!({"questions": [{
+                "id": "continue", "header": "Continue", "question": "Continue?",
+                "options": [
+                    {"label": "Yes", "description": "Continue"},
+                    {"label": "No", "description": "Stop"}
+                ]
+            }]})
+            .to_string(),
+        ),
+        responses::ev_completed("paused"),
+    ])];
+    for (index, reviewer) in [&updated, &initial].into_iter().enumerate() {
+        replies.push(responses::sse(vec![
+            responses::ev_function_call(
+                &format!("command-{index}"),
+                "exec_command",
+                r#"{"cmd":"echo reviewer-test","sandbox_permissions":"require_escalated","justification":"test approval routing"}"#,
+            ),
+            responses::ev_completed(&format!("command-response-{index}")),
+        ]));
+        if *reviewer == ApprovalsReviewer::AutoReview {
+            replies.push(responses::sse(vec![
+                responses::ev_assistant_message("review", r#"{"outcome":"deny"}"#),
+                responses::ev_completed("review-response"),
+            ]));
+        }
+        replies.push(responses::sse_completed(&format!("done-{index}")));
+    }
+    let requests = responses::mount_sse_sequence(&server, replies).await;
+    let codex_home = TempDir::new()?;
+    // Reviewer-only updates do not require the experimental model-switching feature.
+    mock_config(codex_home.path(), &server.uri())?
+        .enable_feature(Feature::GuardianApproval)
+        .write(codex_home.path())?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized_with_timeout(DEFAULT_TIMEOUT)
+        .await?;
+    let id = app
+        .send_thread_start_request_with_auto_env(ThreadStartParams {
+            approval_policy: Some(AskForApproval::OnRequest),
+            approvals_reviewer: Some(initial),
+            ..Default::default()
+        })
+        .await?;
+    let ThreadStartResponse { thread, .. } =
+        timeout(DEFAULT_TIMEOUT, app.read_response(id)).await??;
+    let turn_id = start_turn(&mut app, &thread.id).await?;
+    let request = timeout(DEFAULT_TIMEOUT, app.read_stream_until_request_message()).await??;
+    let ServerRequest::ToolRequestUserInput { request_id, .. } = request else {
+        anyhow::bail!("expected paused turn, received {request:?}");
+    };
+    let result: TurnSettingsUpdateResponse = app
+        .request(|request_id| ClientRequest::TurnSettingsUpdate {
+            request_id,
+            params: TurnSettingsUpdateParams {
+                thread_id: thread.id.clone(),
+                turn_id,
+                approvals_reviewer: Some(updated),
+                ..Default::default()
+            },
+        })
+        .await?;
+    assert_eq!(
+        result,
+        TurnSettingsUpdateResponse {
+            status: TurnSettingsUpdateStatus::Applied,
+        }
+    );
+    app.send_response(
+        request_id,
+        json!({"answers": {"continue": {"answers": ["Yes"]}}}),
+    )
+    .await?;
+
+    for (index, reviewer) in [updated, initial].into_iter().enumerate() {
+        if index != 0 {
+            start_turn(&mut app, &thread.id).await?;
+        }
+        if reviewer == ApprovalsReviewer::User {
+            let request =
+                timeout(DEFAULT_TIMEOUT, app.read_stream_until_request_message()).await??;
+            let ServerRequest::CommandExecutionRequestApproval { request_id, .. } = request else {
+                anyhow::bail!("expected manual approval, received {request:?}");
+            };
+            app.send_response(request_id, json!({"decision": "decline"}))
+                .await?;
+        }
+        let completed: TurnCompletedNotification =
+            timeout(DEFAULT_TIMEOUT, app.read_notification("turn/completed")).await??;
+        assert_eq!(completed.turn.status, TurnStatus::Completed);
+    }
+    let guardian_requests = requests
+        .requests()
+        .into_iter()
+        .filter(|request| request.body_json()["client_metadata"]["x-openai-subagent"] == "guardian")
+        .count();
+    assert_eq!(guardian_requests, 1);
+    Ok(())
+}
+
 async fn start_turn(app: &mut TestAppServer, thread_id: &str) -> Result<String> {
     let request_id = app
         .send_turn_start_request(TurnStartParams {
@@ -438,8 +682,8 @@ fn mock_config(codex_home: &Path, server_uri: &str) -> Result<MockResponsesConfi
     let model = bundled_models_response()?
         .models
         .into_iter()
-        .find(|model| model.slug == "gpt-5.4")
-        .context("bundled catalog should include gpt-5.4")?;
+        .find(|model| model.slug == "gpt-5.5")
+        .context("bundled catalog should include gpt-5.5")?;
     let models = [MODEL_A, MODEL_B]
         .into_iter()
         .map(|slug| {

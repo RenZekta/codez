@@ -1,3 +1,4 @@
+use codex_core_plugins::CompositePluginProvider;
 use codex_core_plugins::PluginsManager;
 use codex_core_plugins::store::PluginStore;
 use codex_login::AuthManager;
@@ -57,7 +58,9 @@ enabled = false
         codex_home.path().to_path_buf(),
         Some(Product::Codex),
         AuthManager::from_auth_for_testing(CodexAuth::create_dummy_chatgpt_auth_for_testing()),
+        codex_runtime_agent_instance::RuntimeAuthSlot::default(),
         skills_service.clone(),
+        Arc::new(CompositePluginProvider::local_and_remote()),
     );
     let plugin_outcome = plugins_manager.plugins_for_config(&plugins_input).await;
 
@@ -77,7 +80,7 @@ enabled = false
             plugins_manager.plugin_skill_snapshots_for_config(&plugins_input),
         );
         let snapshot = skills_service
-            .snapshot_for_config(&skills_input, /*fs*/ None)
+            .snapshot_for_config(&skills_input, /*repository*/ None)
             .await;
 
         assert_eq!(

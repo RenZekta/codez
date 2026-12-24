@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use super::ChatWidget;
 use super::plugin_catalog::marketplace_display_name;
@@ -28,18 +29,30 @@ use codex_app_server_protocol::PluginMarketplaceEntry;
 use codex_app_server_protocol::PluginReadResponse;
 use codex_app_server_protocol::PluginUninstallResponse;
 use codex_features::Feature;
+use codex_protocol::ThreadId;
+use codex_utils_path_uri::PathUri;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
 use ratatui::style::Stylize;
 use ratatui::text::Line;
 
+pub(super) const PLUGINS_CHECK_VIEW_ID: &str = "plugins-check";
 pub(super) const PLUGINS_SELECTION_VIEW_ID: &str = "plugins-selection";
 pub(super) const ALL_PLUGINS_TAB_ID: &str = "all-plugins";
 pub(super) const ADD_MARKETPLACE_TAB_ID: &str = "add-marketplace";
 
+/// The write queue owns the latest choice. Only its editor previews it, until
+/// completion, replacement or disconnect drops the last strong reference.
+pub(crate) struct PluginChoice {
+    pub(crate) cwd: PathBuf,
+    pub(super) id: String,
+    pub(super) enabled: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct PluginListFetchState {
+    check_request: Option<(uuid::Uuid, ThreadId, PathUri)>,
     pub(super) cache_cwd: Option<PathBuf>,
     pub(super) in_flight_cwd: Option<PathBuf>,
     pub(super) vertical_section_requested: bool,
@@ -62,7 +75,62 @@ pub(super) enum PluginsCacheState {
 
 impl ChatWidget {
     pub(crate) fn add_plugins_output(&mut self) {
-        if !self.config.features.enabled(Feature::Plugins) {
+        let Some(thread_id) = self.thread_id() else {
+            return self.show_plugins(self.config.features.enabled(Feature::Plugins));
+        };
+        let mut loading = self.plugins_loading_popup_params();
+        loading.view_id = Some(PLUGINS_CHECK_VIEW_ID);
+        self.bottom_pane.show_selection_view(loading);
+        // Esc dismisses the view, but discovery can still be waiting on the server.
+        if let Some((_, pending_thread, cwd)) = &self.plugins_fetch_state.check_request
+            && *pending_thread == thread_id
+            && cwd == self.session_cwd()
+        {
+            return;
+        }
+        let request_id = uuid::Uuid::new_v4();
+        self.plugins_fetch_state.check_request =
+            Some((request_id, thread_id, self.session_cwd().clone()));
+        self.app_event_tx.send(AppEvent::CheckPlugins {
+            thread_id,
+            request_id,
+        });
+    }
+
+    pub(crate) fn on_plugins_checked(
+        &mut self,
+        request_id: uuid::Uuid,
+        enabled: Result<bool, String>,
+    ) {
+        let Some((_, thread_id, cwd)) = self
+            .plugins_fetch_state
+            .check_request
+            .take_if(|(id, ..)| *id == request_id)
+        else {
+            return;
+        };
+        let active = self.bottom_pane.active_view_id() == Some(PLUGINS_CHECK_VIEW_ID);
+        self.bottom_pane.dismiss_view_by_id(PLUGINS_CHECK_VIEW_ID);
+        if !active {
+            return;
+        }
+        if self.thread_id() == Some(thread_id) && self.session_cwd() == &cwd {
+            match enabled {
+                Ok(enabled) => {
+                    self.show_plugins(enabled && self.config.features.enabled(Feature::Plugins))
+                }
+                Err(err) => {
+                    self.add_error_message(format!("Could not check plugin availability: {err}"))
+                }
+            }
+        }
+        if self.no_modal_or_popup_active() {
+            self.on_modal_or_popup_closed();
+        }
+    }
+
+    fn show_plugins(&mut self, enabled: bool) {
+        if !enabled {
             self.add_info_message(
                 "Plugins are disabled.".to_string(),
                 Some("Enable the plugins feature to use /plugins.".to_string()),
@@ -741,12 +809,25 @@ impl ChatWidget {
         true
     }
 
+    pub(crate) fn track_plugin_toggle(
+        &mut self,
+        cwd: PathBuf,
+        id: String,
+        enabled: bool,
+    ) -> Arc<PluginChoice> {
+        let choice = Arc::new(PluginChoice { cwd, id, enabled });
+        self.pending_plugin_choices
+            .retain(|item| item.upgrade().is_some_and(|item| item.id != choice.id));
+        self.pending_plugin_choices.push(Arc::downgrade(&choice));
+        self.refresh_plugin_toggles();
+        choice
+    }
+
     pub(crate) fn on_plugin_enabled_set(
         &mut self,
         cwd: PathBuf,
-        plugin_id: String,
-        enabled: bool,
-        result: Result<(), String>,
+        plugin_id: &str,
+        result: Result<Option<bool>, String>,
     ) {
         if self.config.cwd.as_path() != cwd.as_path() {
             return;
@@ -756,30 +837,25 @@ impl ChatWidget {
             self.add_error_message(format!(
                 "Failed to update plugin config for {plugin_id}: {err}"
             ));
-            if let PluginsCacheState::Ready(response) = self.plugins_cache_for_current_cwd() {
-                self.refresh_plugins_popup_if_open(&response);
-            }
-            return;
+        } else if let Ok(Some(enabled)) = result
+            && self.plugins_fetch_state.cache_cwd.as_deref() == Some(cwd.as_path())
+            && let PluginsCacheState::Ready(response) = &mut self.plugins_cache
+        {
+            set_plugin_enabled(response, plugin_id, enabled);
         }
+        self.refresh_plugin_toggles();
+    }
 
-        let refreshed_response = match &mut self.plugins_cache {
-            PluginsCacheState::Ready(response)
-                if self.plugins_fetch_state.cache_cwd.as_deref() == Some(cwd.as_path()) =>
-            {
-                for plugin in response
-                    .marketplaces
-                    .iter_mut()
-                    .flat_map(|marketplace| marketplace.plugins.iter_mut())
-                    .filter(|plugin| plugin.id == plugin_id)
-                {
-                    plugin.enabled = enabled;
-                }
-                Some(response.clone())
-            }
-            _ => None,
-        };
+    pub(crate) fn plugin_list_is_active(&self) -> bool {
+        self.bottom_pane
+            .active_tab_id_for_active_view(PLUGINS_SELECTION_VIEW_ID)
+            .is_some()
+    }
 
-        if let Some(response) = refreshed_response {
+    fn refresh_plugin_toggles(&mut self) {
+        if self.plugin_list_is_active()
+            && let PluginsCacheState::Ready(response) = self.plugins_cache_for_current_cwd()
+        {
             self.refresh_plugins_popup_if_open(&response);
         }
     }
@@ -865,14 +941,26 @@ impl ChatWidget {
             "Install the required Apps in ChatGPT to continue:"
         };
         let mut header = ColumnRenderable::new();
-        header.push(Line::from("Plugins".bold()));
-        header.push(Line::from(
-            format!("{} plugin installed.", flow.plugin_display_name).bold(),
-        ));
-        header.push(Line::from(
-            format!("App setup {current}/{total}: {}", app.name).dim(),
-        ));
-        header.push(Line::from(status_label.dim()));
+        header.push(
+            ratatui::widgets::Paragraph::new(Line::from("Plugins".bold()))
+                .wrap(ratatui::widgets::Wrap { trim: false }),
+        );
+        header.push(
+            ratatui::widgets::Paragraph::new(Line::from(
+                format!("{} plugin installed.", flow.plugin_display_name).bold(),
+            ))
+            .wrap(ratatui::widgets::Wrap { trim: false }),
+        );
+        header.push(
+            ratatui::widgets::Paragraph::new(Line::from(
+                format!("App setup {current}/{total}: {}", app.name).dim(),
+            ))
+            .wrap(ratatui::widgets::Wrap { trim: false }),
+        );
+        header.push(
+            ratatui::widgets::Paragraph::new(Line::from(status_label.dim()))
+                .wrap(ratatui::widgets::Wrap { trim: false }),
+        );
 
         let mut items = Vec::new();
 
@@ -885,7 +973,7 @@ impl ChatWidget {
             items.push(SelectionItem {
                 name: install_label.to_string(),
                 description: Some("Open the ChatGPT app management page".to_string()),
-                selected_description: Some("Open the app page in your browser.".to_string()),
+                selected_description: Some("Open the app page in your browser".to_string()),
                 actions: vec![Box::new(move |tx| {
                     tx.send(AppEvent::OpenUrlInBrowser {
                         url: install_url.clone(),
@@ -896,7 +984,7 @@ impl ChatWidget {
         } else {
             items.push(SelectionItem {
                 name: "ChatGPT apps link unavailable".to_string(),
-                description: Some("This app did not provide an install/manage URL.".to_string()),
+                description: Some("This app did not provide an install/manage URL".to_string()),
                 is_disabled: true,
                 ..Default::default()
             });
@@ -905,8 +993,8 @@ impl ChatWidget {
         if is_installed {
             items.push(SelectionItem {
                 name: "Continue".to_string(),
-                description: Some("This app is already installed.".to_string()),
-                selected_description: Some("Advance to the next app.".to_string()),
+                description: Some("This app is already installed".to_string()),
+                selected_description: Some("Advance to the next app".to_string()),
                 actions: vec![Box::new(|tx| {
                     tx.send(AppEvent::PluginInstallAuthAdvance {
                         refresh_connectors: false,
@@ -918,10 +1006,10 @@ impl ChatWidget {
             items.push(SelectionItem {
                 name: "I've installed it".to_string(),
                 description: Some(
-                    "Trust your confirmation and continue to the next app.".to_string(),
+                    "Trust your confirmation and continue to the next app".to_string(),
                 ),
                 selected_description: Some(
-                    "Continue without waiting for refresh to complete.".to_string(),
+                    "Continue without waiting for refresh to complete".to_string(),
                 ),
                 actions: vec![Box::new(|tx| {
                     tx.send(AppEvent::PluginInstallAuthAdvance {
@@ -934,8 +1022,8 @@ impl ChatWidget {
 
         items.push(SelectionItem {
             name: "Skip remaining app setup".to_string(),
-            description: Some("Stop this follow-up flow for this plugin.".to_string()),
-            selected_description: Some("Abandon remaining required app setup.".to_string()),
+            description: Some("Stop this follow-up flow for this plugin".to_string()),
+            selected_description: Some("Abandon remaining required app setup".to_string()),
             actions: vec![Box::new(|tx| {
                 tx.send(AppEvent::PluginInstallAuthAbandon);
             })],
@@ -948,7 +1036,7 @@ impl ChatWidget {
             footer_hint: Some(plugin_detail_hint_line()),
             items,
             col_width_mode: ColumnWidthMode::AutoAllRows,
-            ..Default::default()
+            ..SelectionViewParams::picker()
         })
     }
 
@@ -1024,5 +1112,15 @@ impl ChatWidget {
             PLUGINS_SELECTION_VIEW_ID,
             self.plugins_popup_params(response, active_tab_id, selected_idx),
         );
+    }
+}
+
+pub(super) fn set_plugin_enabled(response: &mut PluginListResponse, id: &str, enabled: bool) {
+    let plugins = response
+        .marketplaces
+        .iter_mut()
+        .flat_map(|marketplace| &mut marketplace.plugins);
+    for plugin in plugins.filter(|plugin| plugin.id == id) {
+        plugin.enabled = enabled;
     }
 }

@@ -15,6 +15,110 @@ use std::process::Output;
 use std::time::Duration;
 use tempfile::TempDir;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_home_symlink_opt_out_uses_loaded_user_config() -> anyhow::Result<()> {
+    use core_test_support::responses;
+    use core_test_support::test_codex_exec::test_codex_exec;
+    use serde_json::json;
+
+    core_test_support::skip_if_sandbox!(Ok(()));
+    for (home_env, root_alias, enabled, ignore_user_config) in [
+        ("user-home", Some("user-home"), true, false),
+        ("home-link/../.codex", Some(".codex"), false, false),
+        ("home-link/../.codex", None, true, false),
+        ("user-home", Some("user-home"), true, true),
+    ] {
+        let test = test_codex_exec();
+        let home = test.home_path().join(".codex");
+        let project_home = test.cwd_path().join(".codex");
+        let child = test.home_path().join("child");
+        for directory in [&home, &project_home, &child] {
+            fs::create_dir(directory)?;
+        }
+        symlink(&home, test.cwd_path().join("user-home"))?;
+        symlink(&child, test.cwd_path().join("home-link"))?;
+        fs::write(
+            home.join("config.toml"),
+            format!("allow_symlinked_codex_home = {enabled}\n"),
+        )?;
+        // The checkout must not enable the opt-out, even when `..` follows a symlink.
+        fs::write(
+            project_home.join("config.toml"),
+            "allow_symlinked_codex_home = true\n",
+        )?;
+        let target = TempDir::new()?;
+        for root in [&home, &project_home] {
+            symlink(target.path(), root.join("visualizations"))?;
+        }
+        let writable_home =
+            root_alias.map_or_else(|| home.clone(), |alias| test.cwd_path().join(alias));
+        let visualizations = writable_home.join("visualizations");
+        let shell_args = json!({
+            "cmd": "printf shell > shell.txt",
+            "workdir": visualizations,
+            "shell": "/bin/sh",
+            "login": false,
+        })
+        .to_string();
+        let patch = format!(
+            "*** Begin Patch\n*** Add File: {}/patch.txt\n+patched\n*** End Patch",
+            visualizations.display()
+        );
+        let server = responses::start_mock_server().await;
+        let should_run = enabled && !ignore_user_config;
+        let mock = responses::mount_sse_sequence(
+            &server,
+            vec![
+                responses::sse(vec![
+                    responses::ev_function_call("shell", "exec_command", &shell_args),
+                    responses::ev_apply_patch_custom_tool_call("patch", &patch),
+                    responses::ev_completed("response-1"),
+                ]),
+                responses::sse(vec![responses::ev_completed("response-2")]),
+            ],
+        )
+        .await;
+        let mut command = test.cmd_with_server(&server);
+        command
+            .env_remove("CODEX_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("CODEX_ACCESS_TOKEN")
+            .env("CODEX_HOME", home_env)
+            .args(["--skip-git-repo-check", "--sandbox", "workspace-write", "--add-dir"])
+            .arg(&visualizations)
+            .args(["-c", "approvals_reviewer=\"user\"", "-c", "features.shell_snapshot_v2=false"])
+            // Session overrides cannot authorize the host's exception either.
+            .args(["-c", "allow_symlinked_codex_home=true"])
+            .args(["-c", "model_provider=\"test\"", "-c"])
+            .arg(format!(
+                "model_providers.test={{name=\"test\",base_url={:?},wire_api=\"responses\",requires_openai_auth=false,supports_websockets=false}}",
+                format!("{}/v1", server.uri())
+            ))
+            .arg("write the files");
+        if ignore_user_config {
+            command.arg("--ignore-user-config");
+        }
+        let output = command.output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(mock.requests().len(), 2);
+        if should_run {
+            assert_eq!(fs::read(target.path().join("shell.txt"))?, b"shell");
+            assert_eq!(fs::read(target.path().join("patch.txt"))?, b"patched\n");
+        } else {
+            let shell_output = mock
+                .function_call_output_text("shell")
+                .expect("shell tool output");
+            assert!(
+                shell_output.contains("symlinked writable roots are not supported"),
+                "{shell_output}"
+            );
+            assert!(!target.path().join("shell.txt").exists());
+            assert!(!target.path().join("patch.txt").exists());
+        }
+    }
+    Ok(())
+}
+
 fn workspace_fixture() -> (TempDir, AbsolutePathBuf) {
     let temp_dir = TempDir::new().expect("create temporary directory");
     let workspace = temp_dir.path().join("workspace");
@@ -514,6 +618,100 @@ async fn seatbelt_blocks_protected_reads_and_writes_through_symlink_aliases() {
         );
         assert_file_contents(&protected, "protected contents");
     }
+
+    // Denying a directory through two links must also protect the intermediate link.
+    let denied_dir = workspace.join("denied-dir");
+    let links = workspace.join("links");
+    fs::create_dir(&links).expect("create links directory");
+    let intermediate = links.join("current");
+    let sibling_link = links.join("sibling");
+    symlink("../private", &intermediate).expect("create intermediate link");
+    symlink("links/current", &denied_dir).expect("create denied directory link");
+    symlink("../private", &sibling_link).expect("create writable sibling link");
+    let profile = permission_profile(
+        &workspace,
+        vec![(denied_dir.clone().into(), FileSystemAccessMode::Deny)],
+    );
+    let allowed = run_path_command("/bin/rm", &sibling_link, &workspace, &profile).await;
+    assert!(allowed.status.success(), "{allowed:?}");
+    let denied = run_path_command("/bin/rm", &intermediate, &workspace, &profile).await;
+    assert!(!denied.status.success(), "{denied:?}");
+    assert_eq!(
+        fs::read_link(&intermediate).expect("preserved link"),
+        std::path::Path::new("../private")
+    );
+    assert_denied_read(&denied_dir.join("secret.env"), &workspace, &profile).await;
+    assert_denied_read(&protected, &workspace, &profile).await;
+
+    let literal = alias.join("denied-name");
+    let physical_name = private.join("denied-name");
+    // A missing literal `~` must stay beneath the physical parent after alias resolution.
+    let missing_parent = private.join("./~");
+    let late_file = missing_parent.join("secret");
+    // Neither the link target nor its parent exists when Seatbelt receives the policy.
+    symlink("future/config", private.join("pending")).expect("create dangling link");
+    let future = private.join("future/config");
+    let blocker = private.join("blocker");
+    fs::write(&blocker, "not a directory yet").expect("create non-directory prefix");
+    symlink("blocker/config", private.join("blocked")).expect("link through file");
+    let target_dir = workspace.join("separate-root");
+    fs::create_dir(&target_dir).expect("create separate readable root");
+    let target = target_dir.join("original");
+    fs::write(&target, "original contents").expect("write original target");
+    let replacement = workspace.join("replacement");
+    let sibling = private.join("allowed.txt");
+    symlink(&target, &physical_name).expect("link denied name to protected file");
+    fs::write(&replacement, "replacement contents").expect("write replacement");
+    fs::write(&sibling, "allowed contents").expect("write sibling");
+    let profile = permission_profile(
+        &workspace,
+        vec![
+            (target_dir.into(), FileSystemAccessMode::Read),
+            (literal.clone().into(), FileSystemAccessMode::Deny),
+            (alias.join("./~/secret").into(), FileSystemAccessMode::Deny),
+            (alias.join("pending/key").into(), FileSystemAccessMode::Deny),
+            (alias.join("blocked/key").into(), FileSystemAccessMode::Deny),
+        ],
+    );
+    let output = run_after_policy_applied(
+        r#"
+        for denied in "$1" "$4" "$5" "$6" "$8/future/config/key" "$8/blocker/config/key"; do
+            /bin/cat "$denied" && exit 1
+        done
+        /bin/mv "$8/future/config/key" "$8/moved-key" && exit 2
+        /bin/mv "$8/future" "$8/moved-parent" && exit 3
+        /bin/cat "$7" "$8/future/config/public"
+        "#,
+        &literal,
+        vec![
+            physical_name.display().to_string(),
+            target.display().to_string(),
+            late_file.display().to_string(),
+            sibling.display().to_string(),
+            private.display().to_string(),
+        ],
+        &workspace,
+        &profile,
+        || {
+            fs::rename(&replacement, &physical_name)
+                .expect("replace denied symlink with regular file");
+            fs::create_dir(&missing_parent).expect("create missing parent");
+            fs::write(&late_file, "late contents").expect("create late file");
+            fs::create_dir_all(&future).expect("create target directory after launch");
+            fs::write(future.join("key"), "late key").expect("create denied target");
+            fs::write(future.join("public"), " public").expect("create readable sibling");
+            fs::remove_file(&blocker).expect("remove non-directory prefix");
+            fs::create_dir_all(blocker.join("config")).expect("replace file with directory");
+            fs::write(blocker.join("config/key"), "second key")
+                .expect("create second denied target");
+        },
+    )
+    .await;
+    assert!(
+        output.status.success(),
+        "unexpected read results: {output:?}"
+    );
+    assert_eq!(output.stdout, b"allowed contents public");
 }
 
 #[tokio::test]

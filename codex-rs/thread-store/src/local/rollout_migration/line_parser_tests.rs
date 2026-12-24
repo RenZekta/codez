@@ -23,12 +23,12 @@ fn parses_legacy_numeric_event_payloads_through_value() {
             "info": null,
             "rate_limits": {
                 "primary": {
-                    "used_percent": 2,
+                    "used_percent": 0.0,
                     "window_minutes": 300,
                     "resets_at": 1_770_414_841,
                 },
                 "secondary": {
-                    "used_percent": 12,
+                    "used_percent": 12.5,
                     "window_minutes": 10_080,
                     "resets_at": 1_770_698_702,
                 },
@@ -47,7 +47,10 @@ fn parses_legacy_numeric_event_payloads_through_value() {
         .expect("keep legacy token count");
     assert!(matches!(
         parsed.item,
-        RolloutItem::EventMsg(EventMsg::TokenCount(_))
+        RolloutItem::EventMsg {
+            event: EventMsg::TokenCount(_),
+            ..
+        }
     ));
 }
 
@@ -76,7 +79,10 @@ fn normalizes_legacy_rate_limit_reset_timestamps() {
         .expect("keep legacy token count");
     assert!(matches!(
         parsed.item,
-        RolloutItem::EventMsg(EventMsg::TokenCount(_))
+        RolloutItem::EventMsg {
+            event: EventMsg::TokenCount(_),
+            ..
+        }
     ));
 }
 
@@ -155,7 +161,10 @@ fn normalizes_legacy_review_entry_prompt() {
         .expect("keep legacy review entry");
     assert!(matches!(
         parsed.item,
-        RolloutItem::EventMsg(EventMsg::EnteredReviewMode(_))
+        RolloutItem::EventMsg {
+            event: EventMsg::EnteredReviewMode(_),
+            ..
+        }
     ));
 }
 
@@ -187,7 +196,10 @@ fn normalizes_legacy_plain_command_cwd() {
         .expect("keep legacy command");
     assert!(matches!(
         parsed.item,
-        RolloutItem::EventMsg(EventMsg::ExecCommandEnd(_))
+        RolloutItem::EventMsg {
+            event: EventMsg::ExecCommandEnd(_),
+            ..
+        }
     ));
 }
 

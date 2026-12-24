@@ -4,6 +4,7 @@ use app_test_support::create_mock_responses_server_sequence;
 use app_test_support::write_mock_responses_config_toml;
 use codex_app_server_client::AppServerEvent;
 use codex_app_server_protocol::ClientRequest;
+use codex_app_server_protocol::ImageReference;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::SortDirection;
@@ -17,9 +18,12 @@ use codex_app_server_protocol::UserInput;
 use codex_protocol::protocol::AgentMessageEvent;
 use codex_protocol::protocol::ThreadRolledBackEvent;
 use codex_protocol::protocol::UserMessageEvent;
+use codex_protocol::user_input::TextElement;
 use codex_rollout::CompactedItem;
+use codex_rollout::RolloutLine;
 use core_test_support::responses;
 use pretty_assertions::assert_eq;
+use std::sync::Arc;
 use tempfile::tempdir;
 
 fn preview_line(speaker: TranscriptPreviewSpeaker, text: &str) -> TranscriptPreviewLine {
@@ -38,10 +42,13 @@ fn rollout_user_message(text: &str) -> RolloutItem {
 
 fn rollout_agent_message(text: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::AgentMessage(AgentMessageEvent {
+        file_environment: None,
+        moderation: None,
         message: text.to_string(),
         phase: None,
         memory_citation: None,
         delivery: None,
+        questions: None,
     }))
 }
 
@@ -70,15 +77,20 @@ fn legacy_transcript_preview_scans_tail_across_compaction() {
         vec![
             rollout_user_message("older user"),
             rollout_agent_message("older assistant"),
-            RolloutItem::Compacted(CompactedItem {
+            RolloutItem::Compacted(Box::new(CompactedItem {
                 message: String::from("summary that is not transcript text"),
                 replacement_history: None,
+                retained_context: None,
+                guardian_history: None,
                 mcp_resource_origins: None,
                 window_number: None,
                 first_window_id: None,
                 previous_window_id: None,
                 window_id: None,
-            }),
+                compaction_response_id: None,
+                latest_token_usage_record: None,
+                resume_metadata: None,
+            })),
             rollout_user_message("recent user"),
             rollout_agent_message("commentary one\ncommentary two"),
             rollout_agent_message("final one\n\n final two "),
@@ -201,15 +213,20 @@ fn legacy_transcript_preview_falls_back_for_oversized_hidden_record() {
         &path,
         vec![
             rollout_user_message("older user"),
-            RolloutItem::Compacted(CompactedItem {
+            RolloutItem::Compacted(Box::new(CompactedItem {
                 message: "x".repeat(MAX_LEGACY_TRANSCRIPT_PREVIEW_SCAN_BYTES),
                 replacement_history: None,
+                retained_context: None,
+                guardian_history: None,
                 mcp_resource_origins: None,
                 window_number: None,
                 first_window_id: None,
                 previous_window_id: None,
                 window_id: None,
-            }),
+                compaction_response_id: None,
+                latest_token_usage_record: None,
+                resume_metadata: None,
+            })),
             rollout_agent_message("recent assistant"),
         ],
     );
@@ -228,15 +245,20 @@ fn legacy_transcript_preview_falls_back_for_oversized_hidden_record() {
 fn legacy_transcript_preview_falls_back_when_scan_budget_is_exhausted() {
     let temp_dir = tempdir().expect("tempdir");
     let path = temp_dir.path().join("rollout.jsonl");
-    let compacted = RolloutItem::Compacted(CompactedItem {
+    let compacted = RolloutItem::Compacted(Box::new(CompactedItem {
         message: "x".repeat(MAX_LEGACY_TRANSCRIPT_PREVIEW_SCAN_BYTES / 8),
         replacement_history: None,
+        retained_context: None,
+        guardian_history: None,
         mcp_resource_origins: None,
         window_number: None,
         first_window_id: None,
         previous_window_id: None,
         window_id: None,
-    });
+        compaction_response_id: None,
+        latest_token_usage_record: None,
+        resume_metadata: None,
+    }));
     let mut items = vec![rollout_user_message("older user")];
     items.extend(std::iter::repeat_n(compacted, 9));
     items.push(rollout_agent_message("recent assistant"));
@@ -254,12 +276,16 @@ fn legacy_transcript_preview_falls_back_when_scan_budget_is_exhausted() {
 
 #[test]
 fn transcript_preview_reverse_scan_stops_before_older_items() {
-    let newest = ThreadItem::AgentMessage {
+    let newest = ThreadItemPayload::AgentMessage {
+        file_environment: None,
+        moderation: None,
         id: String::from("final"),
         text: String::from("one\ntwo\nthree\nfour\nfive\nsix"),
         phase: None,
         memory_citation: None,
         delivery: None,
+        questions: None,
+        intelligent_ui: None,
     };
     let mut lines = Vec::new();
 
@@ -341,15 +367,20 @@ async fn transcript_preview_for_history_mode(
     let thread_id = ThreadId::from_string(&started.thread.id).expect("thread id");
     for index in 0..=invisible_newer_turns {
         let input = if index == 0 {
+            let link = "[@sample](plugin://sample@test)";
             UserInput::Text {
-                text: String::from("recent user"),
-                text_elements: Vec::new(),
+                text: format!("{link} recent user"),
+                text_elements: vec![
+                    TextElement::new((0..link.len()).into(), Some("@sample".into())).into(),
+                ],
             }
         } else {
             UserInput::Image {
-                url: String::from(
-                    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
-                ),
+                image: ImageReference::Inline {
+                    url: Arc::from(
+                        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+                    ),
+                },
                 detail: None,
             }
         };
@@ -370,7 +401,7 @@ async fn transcript_preview_for_history_mode(
                     panic!("app-server event stream closed before turn completed");
                 };
                 if matches!(
-                    event,
+                    event.event,
                     AppServerEvent::ServerNotification(notification)
                         if matches!(notification.as_ref(), ServerNotification::TurnCompleted(_))
                 ) {
@@ -388,10 +419,12 @@ async fn transcript_preview_for_history_mode(
                 request_id: RequestId::String(String::from("preview-items-list")),
                 params: ThreadItemsListParams {
                     thread_id: thread_id.to_string(),
+                    defer_images: false,
                     turn_id: None,
                     cursor: None,
                     limit: Some(TRANSCRIPT_PREVIEW_ITEMS_PAGE_SIZE),
                     sort_direction: Some(SortDirection::Desc),
+                    defer_output: None,
                 },
             })
             .await
@@ -400,7 +433,7 @@ async fn transcript_preview_for_history_mode(
         let mut first_page_lines = Vec::new();
         append_transcript_preview_lines(
             &mut first_page_lines,
-            first_page.data.iter().map(|entry| &entry.item),
+            first_page.data.iter().map(|entry| &entry.item.payload),
             codex_home.path(),
             /*inline_visualization_context*/ None,
         );
@@ -426,7 +459,7 @@ async fn transcript_preview_preserves_legacy_and_paginated_output() {
     assert_eq!(
         paginated,
         vec![
-            preview_line(TranscriptPreviewSpeaker::User, "recent user"),
+            preview_line(TranscriptPreviewSpeaker::User, "@sample recent user"),
             preview_line(TranscriptPreviewSpeaker::Assistant, "commentary one"),
             preview_line(TranscriptPreviewSpeaker::Assistant, "commentary two"),
             preview_line(TranscriptPreviewSpeaker::Assistant, "final one"),
@@ -447,7 +480,7 @@ async fn paginated_transcript_preview_pages_past_old_item_budget() {
     assert_eq!(
         lines,
         vec![
-            preview_line(TranscriptPreviewSpeaker::User, "recent user"),
+            preview_line(TranscriptPreviewSpeaker::User, "@sample recent user"),
             preview_line(TranscriptPreviewSpeaker::Assistant, "commentary one"),
             preview_line(TranscriptPreviewSpeaker::Assistant, "commentary two"),
             preview_line(TranscriptPreviewSpeaker::Assistant, "final one"),

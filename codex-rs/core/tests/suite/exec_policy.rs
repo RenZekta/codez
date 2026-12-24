@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
+use anyhow::Context;
 use anyhow::Result;
 use codex_config::test_support::CloudConfigBundleFixture;
 use codex_core::EnvironmentConfig;
@@ -27,14 +28,19 @@ use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::user_input::UserInput;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
+use core_test_support::responses::ev_exec_command_call;
 use core_test_support::responses::ev_function_call;
 use core_test_support::responses::ev_response_created;
+use core_test_support::responses::mount_function_call_agent_response;
 use core_test_support::responses::mount_sse_once;
+use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::sse;
+use core_test_support::responses::sse_completed;
 use core_test_support::responses::start_mock_server;
 use core_test_support::skip_if_target_windows;
 use core_test_support::skip_if_wine_exec;
-use core_test_support::test_codex::local_selections;
+use core_test_support::test_codex::TestCodexHarness;
+use core_test_support::test_codex::local_requests;
 use core_test_support::test_codex::test_codex;
 use core_test_support::test_codex::turn_permission_fields;
 use core_test_support::wait_for_event;
@@ -73,7 +79,7 @@ async fn submit_user_turn(
                 text_elements: Vec::new(),
             }])
             .with_thread_settings(ThreadSettingsOverrides {
-                environments: Some(local_selections(test.config.cwd.clone())),
+                environments: Some(local_requests(test.config.cwd.clone())),
                 approval_policy: Some(approval_policy),
                 sandbox_policy: Some(sandbox_policy),
                 permission_profile,
@@ -105,8 +111,14 @@ fn assert_no_matched_rules_invariant(output_item: &Value) {
     );
 }
 
+#[test_case::test_case(ReviewDecision::denied("git status was not approved"), None; "decline")]
+#[test_case::test_case(ReviewDecision::Approved, None; "approve")]
+#[test_case::test_case(ReviewDecision::Approved, Some("missing-working-directory"); "approve_then_launch_fails")]
 #[tokio::test]
-async fn git_status_requires_approval_under_unless_trusted() -> Result<()> {
+async fn git_status_requires_approval_under_unless_trusted(
+    decision: ReviewDecision,
+    workdir: Option<&str>,
+) -> Result<()> {
     skip_if_wine_exec!(Ok(()), "command approval requires host-native paths");
 
     let server = start_mock_server().await;
@@ -124,7 +136,7 @@ async fn git_status_requires_approval_under_unless_trusted() -> Result<()> {
     });
     let test = builder.build_with_auto_env(&server).await?;
     let call_id = "git-status-approval";
-    let args = json!({"cmd": "git status", "yield_time_ms": 1_000});
+    let args = json!({"cmd": "git status", "yield_time_ms": 1_000, "workdir": workdir});
     let initial_mock = mount_sse_once(
         &server,
         sse(vec![
@@ -149,31 +161,54 @@ async fn git_status_requires_approval_under_unless_trusted() -> Result<()> {
             text_elements: Vec::new(),
         }]))
         .await?;
-    let event = wait_for_event(&test.codex, |event| {
-        matches!(
-            event,
-            EventMsg::ExecApprovalRequest(_) | EventMsg::TurnComplete(_)
-        )
-    })
-    .await;
-    let EventMsg::ExecApprovalRequest(approval) = event else {
-        let output = results_mock.function_call_output_text(call_id);
-        panic!(
-            "expected git status to request approval before turn completion; output: {output:?}"
-        );
-    };
-    assert_eq!(approval.call_id, call_id);
-    test.codex
-        .submit(Op::ExecApproval {
-            id: approval.effective_approval_id(),
-            turn_id: None,
-            decision: ReviewDecision::denied("git status was not approved"),
-        })
-        .await?;
-    wait_for_event(&test.codex, |event| {
-        matches!(event, EventMsg::TurnComplete(_))
-    })
-    .await;
+    let mut events = Vec::new();
+    let mut process_id = None;
+    let mut turn_complete = false;
+    let mut awaiting_exit = decision == ReviewDecision::Approved;
+    // A yielded process can publish its exit after the model finishes the turn.
+    while !turn_complete || awaiting_exit {
+        match test.codex.next_event().await?.msg {
+            EventMsg::ItemStarted(event) if event.item.id() == call_id => {
+                events.push("start");
+            }
+            EventMsg::ExecApprovalRequest(approval) => {
+                events.push("prompt");
+                assert_eq!(approval.call_id, call_id);
+                test.codex
+                    .submit(Op::ExecApproval {
+                        id: approval.effective_approval_id(),
+                        turn_id: Some(approval.turn_id),
+                        decision: decision.clone(),
+                    })
+                    .await?;
+            }
+            EventMsg::ExecCommandBegin(event) if event.call_id == call_id => {
+                events.push("launch");
+                process_id = event.process_id;
+                assert_eq!(process_id.is_some(), workdir.is_none());
+            }
+            EventMsg::ExecCommandEnd(event) if event.call_id == call_id => {
+                events.push("exit");
+                awaiting_exit = false;
+            }
+            EventMsg::ItemCompleted(event) => {
+                if let codex_protocol::items::TurnItem::CommandExecution(item) = event.item {
+                    if workdir.is_some() {
+                        assert_eq!(
+                            item.status,
+                            codex_protocol::items::CommandExecutionStatus::Failed
+                        );
+                    }
+                    assert_eq!(item.id, call_id);
+                    assert_eq!(item.process_id, process_id);
+                    assert_eq!(item.executor_environment_id, None);
+                    events.push("finish");
+                }
+            }
+            EventMsg::TurnComplete(_) => turn_complete = true,
+            _ => {}
+        }
+    }
     assert!(
         initial_mock
             .single_request()
@@ -185,7 +220,12 @@ async fn git_status_requires_approval_under_unless_trusted() -> Result<()> {
         .single_request()
         .function_call_output_text(call_id)
         .expect("shell command output");
-    assert!(output.contains("git status was not approved"), "{output}");
+    if decision == ReviewDecision::Approved {
+        assert_eq!(events, ["start", "prompt", "launch", "finish", "exit"]);
+    } else {
+        assert_eq!(events, ["start", "prompt", "finish"]);
+        assert!(output.contains("git status was not approved"), "{output}");
+    }
 
     Ok(())
 }
@@ -240,7 +280,7 @@ prefix_rule(pattern=["git", "status"], decision="allow")
 }
 
 #[tokio::test]
-async fn granular_complex_forced_rm_denial_explains_why_the_command_was_rejected() -> Result<()> {
+async fn never_complex_forced_rm_denial_explains_why_the_command_was_rejected() -> Result<()> {
     skip_if_target_windows!(Ok(()), "uses a POSIX shell command fixture");
 
     let server = start_mock_server().await;
@@ -273,13 +313,7 @@ async fn granular_complex_forced_rm_denial_explains_why_the_command_was_rejected
     submit_user_turn(
         &test,
         "run the forced rm loop",
-        AskForApproval::Granular(GranularApprovalConfig {
-            sandbox_approval: false,
-            rules: true,
-            skill_approval: true,
-            request_permissions: true,
-            mcp_elicitations: true,
-        }),
+        AskForApproval::Never,
         PermissionProfile::read_only(),
         /*collaboration_mode*/ None,
     )
@@ -303,21 +337,52 @@ async fn granular_complex_forced_rm_denial_explains_why_the_command_was_rejected
     Ok(())
 }
 
+#[test_case::test_case(PermissionProfile::workspace_write(), ReviewDecision::Approved, false; "approved_with_write_access")]
+#[test_case::test_case(PermissionProfile::read_only(), ReviewDecision::Approved, true; "approval_preserves_read_only_sandbox")]
+#[test_case::test_case(PermissionProfile::workspace_write(), ReviewDecision::denied("rejected by user"), true; "user_can_deny")]
 #[tokio::test]
-async fn granular_complex_forced_rm_requests_approval_when_allowed() -> Result<()> {
+async fn granular_dangerous_command_approval_preserves_permissions(
+    permission_profile: PermissionProfile,
+    decision: ReviewDecision,
+    sentinel_survives: bool,
+) -> Result<()> {
     skip_if_target_windows!(Ok(()), "uses a POSIX shell command fixture");
 
-    let server = start_mock_server().await;
-    let mut builder = test_codex();
-    let test = builder.build_with_auto_env(&server).await?;
+    let harness =
+        TestCodexHarness::with_auto_env_builder(test_codex().with_config(move |config| {
+            config.permissions.approval_policy =
+                Constrained::allow_any(AskForApproval::Granular(GranularApprovalConfig {
+                    sandbox_approval: false,
+                    rules: false,
+                    skill_approval: false,
+                    request_permissions: true,
+                    mcp_elicitations: true,
+                }));
+            config
+                .permissions
+                .set_permission_profile(permission_profile)
+                .unwrap();
+            config.approvals_reviewer = ApprovalsReviewer::User;
+        }))
+        .await?;
+    let test = harness.test();
+    harness
+        .write_file(
+            "forced-rm-sentinel",
+            "must remain until approved with write access",
+        )
+        .await?;
+    let command = "for target in forced-rm-sentinel; do rm -rf \"$target\"; done";
     let call_id = "forced-rm-approval";
     let args = json!({
-        "cmd": COMPLEX_FORCED_RM_COMMAND,
-        "yield_time_ms": 1_000,
+        "cmd": command,
+        // This one-turn fixture has no follow-up poll. Wait for a cold
+        // sandbox to exit before inspecting the sentinel.
+        "yield_time_ms": 5_000,
     });
 
     mount_sse_once(
-        &server,
+        harness.server(),
         sse(vec![
             ev_response_created("resp-forced-rm-approval-1"),
             ev_function_call(call_id, "exec_command", &serde_json::to_string(&args)?),
@@ -325,8 +390,8 @@ async fn granular_complex_forced_rm_requests_approval_when_allowed() -> Result<(
         ]),
     )
     .await;
-    mount_sse_once(
-        &server,
+    let results_mock = mount_sse_once(
+        harness.server(),
         sse(vec![
             ev_assistant_message("msg-forced-rm-approval-1", "done"),
             ev_completed("resp-forced-rm-approval-2"),
@@ -334,20 +399,12 @@ async fn granular_complex_forced_rm_requests_approval_when_allowed() -> Result<(
     )
     .await;
 
-    submit_user_turn(
-        &test,
-        "run the forced rm loop",
-        AskForApproval::Granular(GranularApprovalConfig {
-            sandbox_approval: true,
-            rules: true,
-            skill_approval: true,
-            request_permissions: true,
-            mcp_elicitations: true,
-        }),
-        PermissionProfile::read_only(),
-        /*collaboration_mode*/ None,
-    )
-    .await?;
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "run the forced rm loop".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
 
     let approval_event = wait_for_event(&test.codex, |event| {
         matches!(
@@ -359,16 +416,17 @@ async fn granular_complex_forced_rm_requests_approval_when_allowed() -> Result<(
     let EventMsg::ExecApprovalRequest(approval) = approval_event else {
         panic!("expected forced rm to request approval before turn completion");
     };
-    assert_eq!(
-        approval.command.last().map(String::as_str),
-        Some(COMPLEX_FORCED_RM_COMMAND)
-    );
+    assert_eq!(approval.command.last().map(String::as_str), Some(command));
 
+    assert!(
+        harness.path_exists("forced-rm-sentinel").await?,
+        "the command must wait for approval"
+    );
     test.codex
         .submit(Op::ExecApproval {
             id: approval.effective_approval_id(),
             turn_id: None,
-            decision: ReviewDecision::denied("rejected by user"),
+            decision,
         })
         .await?;
     wait_for_event(&test.codex, |event| {
@@ -376,6 +434,18 @@ async fn granular_complex_forced_rm_requests_approval_when_allowed() -> Result<(
     })
     .await;
 
+    let result = results_mock.single_request();
+    if !sentinel_survives {
+        let output = result
+            .function_call_output_text(call_id)
+            .expect("the approved command should return its result");
+        assert!(output.contains("Process exited with code 0"), "{output}");
+    }
+    assert_eq!(
+        harness.path_exists("forced-rm-sentinel").await?,
+        sentinel_survives
+    );
+    assert_no_matched_rules_invariant(&result.function_call_output(call_id));
     Ok(())
 }
 
@@ -513,6 +583,105 @@ async fn unified_exec_disabled_windows_sandbox_rejects_managed_read_only_command
     Ok(())
 }
 
+#[test_case::test_case(
+    "Write-Output start 'https://example.invalid/diagnostic'",
+    Some("https://example.invalid/diagnostic"); "literal_url"
+)]
+#[test_case::test_case(
+    "Start-Process cmd.exe -ArgumentList '/c exit 0' -Wait; Write-Output 'https://example.invalid/diagnostic'",
+    Some("https://example.invalid/diagnostic"); "independent_process"
+)]
+#[test_case::test_case(
+    "Start-Process 'https://example.invalid/diagnostic'",
+    None; "direct_launch"
+)]
+#[test_case::test_case(
+    "wt.exe cmd.exe /c start https://example.invalid/diagnostic",
+    None; "terminal_launch"
+)]
+#[test_case::test_case(
+    "Write-Output start 'https://example.invalid/diagnostic' | Out-String",
+    None; "pipeline"
+)]
+#[test_case::test_case(
+    "$target = 'https://example.invalid/diagnostic'; Start-Process $target",
+    None; "variable_target"
+)]
+#[tokio::test]
+#[cfg_attr(not(windows), ignore = "requires native Windows PowerShell execution")]
+async fn powershell_independent_literal_commands_preserve_url_launch_checks(
+    script: &str,
+    expected_output: Option<&str>,
+) -> Result<()> {
+    core_test_support::skip_if_remote!(Ok(()), "requires local Windows PowerShell execution");
+    let server = start_mock_server().await;
+    let user_shell = codex_shell_command::shell_detect::DetectedShell {
+        shell_type: codex_shell_command::shell_detect::ShellType::PowerShell,
+        shell_path: which::which("powershell.exe").context("Windows PowerShell is unavailable")?,
+    }
+    .into();
+    let mut builder = test_codex()
+        .with_user_shell(user_shell)
+        .with_config(|config| {
+            config
+                .features
+                .enable(Feature::UnifiedExec)
+                .expect("test config should allow feature update");
+        });
+    let test = builder.build_with_auto_env(&server).await?;
+    let call_id = "powershell-policy";
+    let args = json!({ "cmd": script, "login": false, "yield_time_ms": 10_000 });
+    let command =
+        mount_function_call_agent_response(&server, call_id, &args.to_string(), "exec_command")
+            .await;
+    test.submit_turn("run the PowerShell command").await?;
+    let output = command
+        .completion
+        .single_request()
+        .function_call_output_text(call_id)
+        .expect("shell call should produce a tool response");
+    let Some(expected_output) = expected_output else {
+        assert!(
+            output.contains("rejected: blocked by policy"),
+            "{script}: {output}"
+        );
+        return Ok(());
+    };
+
+    // A permitted command can outlive the first yield. Keep the output from
+    // every chunk and require the same process to report a successful exit.
+    let mut chunk = super::unified_exec::parse_unified_exec_output(&output)?;
+    let mut output = chunk.output;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
+    for poll in 0.. {
+        let Some(session_id) = chunk.process_id else {
+            break;
+        };
+        let args = json!({
+            "session_id": session_id.parse::<i32>()?,
+            "chars": "",
+            "yield_time_ms": 10_000,
+        });
+        let call_id = format!("powershell-poll-{poll}");
+        let response =
+            mount_function_call_agent_response(&server, &call_id, &args.to_string(), "write_stdin")
+                .await;
+        tokio::time::timeout_at(deadline, test.submit_turn("wait for command completion"))
+            .await
+            .with_context(|| format!("timed out waiting for {script}"))??;
+        let raw = response
+            .completion
+            .single_request()
+            .function_call_output_text(&call_id)
+            .expect("poll should produce a tool response");
+        chunk = super::unified_exec::parse_unified_exec_output(&raw)?;
+        output.push_str(&chunk.output);
+    }
+    assert_eq!(chunk.exit_code, Some(0), "{script}: {output}");
+    assert!(output.contains(expected_output), "{script}: {output}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn execpolicy_blocks_shell_invocation() -> Result<()> {
     let mut builder = test_codex().with_config(|config| {
@@ -525,7 +694,7 @@ async fn execpolicy_blocks_shell_invocation() -> Result<()> {
         .expect("create policy directory");
         fs::write(
             &policy_path,
-            r#"prefix_rule(pattern=["echo"], decision="forbidden")"#,
+            r#"prefix_rule(pattern=["bash"], canonical_matching=True, decision="forbidden")"#,
         )
         .expect("write policy file");
     });
@@ -534,7 +703,7 @@ async fn execpolicy_blocks_shell_invocation() -> Result<()> {
 
     let call_id = "shell-forbidden";
     let args = json!({
-        "cmd": "echo blocked",
+        "cmd": "bAſh --version",
         "yield_time_ms": 1_000,
     });
 
@@ -566,7 +735,7 @@ async fn execpolicy_blocks_shell_invocation() -> Result<()> {
                 text_elements: Vec::new(),
             }])
             .with_thread_settings(ThreadSettingsOverrides {
-                environments: Some(local_selections(test.config.cwd.clone())),
+                environments: Some(local_requests(test.config.cwd.clone())),
                 approval_policy: Some(AskForApproval::Never),
                 sandbox_policy: Some(sandbox_policy),
                 permission_profile,
@@ -593,10 +762,92 @@ async fn execpolicy_blocks_shell_invocation() -> Result<()> {
         .function_call_output_text(call_id)
         .expect("forbidden command should produce a tool response");
     assert!(
-        output.contains("policy forbids commands starting with `echo`"),
+        output.contains("policy forbids commands starting with `'bAſh'`"),
         "unexpected output: {output}"
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn inherited_policy_allows_remembered_commands_and_enforces_managed_denials() -> Result<()> {
+    skip_if_target_windows!(Ok(()), "uses POSIX touch");
+    let server = start_mock_server().await;
+    let test = test_codex()
+        .with_cloud_config_bundle(CloudConfigBundleFixture::loader_with_enterprise_requirement(
+            r#"[rules]
+prefix_rules = [{ pattern = [{ token = "touch" }, { token = "denied-ma\u0301rker" }], canonical_matching = true, decision = "forbidden" }]"#,
+        ))
+        .build_with_auto_env(&server)
+        .await?;
+    let mut options = test.start_thread_options().await;
+    options.config.permissions.approval_policy =
+        Constrained::allow_any(AskForApproval::UnlessTrusted);
+    let stack = options
+        .config
+        .config_layer_stack
+        .clone()
+        .with_user_and_project_exec_policy_rules_ignored(
+            /*ignore_user_and_project_exec_policy_rules*/ true,
+        );
+    let managed = stack
+        .requirements()
+        .exec_policy
+        .as_deref()
+        .expect("managed rule")
+        .clone();
+    let mut snapshot = managed.as_ref().clone();
+    snapshot.add_prefix_rule(&["touch".into(), "allowed-marker".into()], Decision::Allow)?;
+    options.config.config_layer_stack = stack;
+    options.set_inherited_exec_policy(snapshot.into(), Some(managed.into()));
+    let child = test.thread_manager.start_thread(options).await?.thread;
+
+    let requests = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("commands"),
+                ev_exec_command_call("allowed", "touch allowed-marker"),
+                ev_exec_command_call("denied", "touch Denied-MárKer"),
+                ev_completed("commands"),
+            ]),
+            sse_completed("done"),
+        ],
+    )
+    .await;
+    child
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "run both commands".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    let event = wait_for_event(&child, |event| {
+        matches!(
+            event,
+            EventMsg::ExecApprovalRequest(_) | EventMsg::TurnComplete(_)
+        )
+    })
+    .await;
+    assert!(
+        matches!(event, EventMsg::TurnComplete(_)),
+        "unexpected approval: {event:?}"
+    );
+    let files = test
+        .fs()
+        .read_directory(
+            &test.executor_environment().selection().cwd,
+            /*sandbox*/ None,
+        )
+        .await?;
+    assert!(files.iter().any(|file| file.file_name == "allowed-marker"));
+    assert!(!files.iter().any(|file| file.file_name == "Denied-MárKer"));
+    let denial = requests
+        .function_call_output_text("denied")
+        .expect("denied command output");
+    assert!(
+        denial.contains("policy forbids commands starting with `touch 'Denied-MárKer'`"),
+        "{denial}"
+    );
     Ok(())
 }
 
@@ -715,17 +966,16 @@ async fn environment_command_restrictions_override_saved_prefix_approvals() -> R
         .environment_ready(
             &selection,
             EnvironmentConfig {
+                environment_hooks: Default::default(),
                 allow_login_shell: true,
                 workspace_roots: selection.workspace_roots.clone(),
                 permission_profile: PermissionProfileSnapshot::legacy(PermissionProfile::Disabled),
                 shell_environment_policy: Default::default(),
                 windows_sandbox_level: WindowsSandboxLevel::from_config(&test.config),
-                windows_sandbox_private_desktop: test
-                    .config
-                    .permissions
-                    .windows_sandbox_private_desktop,
+                windows_sandbox_type: test.config.permissions.windows_sandbox_type,
                 use_legacy_landlock: test.config.features.use_legacy_landlock(),
                 exec_policy: Some(RequirementsExecPolicy::new(invalid_policy)),
+                plugins: Default::default(),
                 mcp_policy: None,
                 network_policy: None,
                 selected_capability_roots: Vec::new(),
@@ -745,17 +995,16 @@ async fn environment_command_restrictions_override_saved_prefix_approvals() -> R
         .environment_ready(
             &selection,
             EnvironmentConfig {
+                environment_hooks: Default::default(),
                 allow_login_shell: true,
                 workspace_roots: selection.workspace_roots.clone(),
                 permission_profile: PermissionProfileSnapshot::legacy(PermissionProfile::Disabled),
                 shell_environment_policy: Default::default(),
                 windows_sandbox_level: WindowsSandboxLevel::from_config(&test.config),
-                windows_sandbox_private_desktop: test
-                    .config
-                    .permissions
-                    .windows_sandbox_private_desktop,
+                windows_sandbox_type: test.config.permissions.windows_sandbox_type,
                 use_legacy_landlock: test.config.features.use_legacy_landlock(),
                 exec_policy: Some(RequirementsExecPolicy::new(environment_policy)),
+                plugins: Default::default(),
                 mcp_policy: None,
                 network_policy: None,
                 selected_capability_roots: Vec::new(),
@@ -854,6 +1103,7 @@ async fn environment_command_policy_changes_invalidate_session_approvals() -> Re
                 .environment_ready(
                     &selection,
                     EnvironmentConfig {
+                        environment_hooks: Default::default(),
                         allow_login_shell: true,
                         workspace_roots: selection.workspace_roots.clone(),
                         permission_profile: PermissionProfileSnapshot::legacy(
@@ -861,12 +1111,10 @@ async fn environment_command_policy_changes_invalidate_session_approvals() -> Re
                         ),
                         shell_environment_policy: Default::default(),
                         windows_sandbox_level: WindowsSandboxLevel::from_config(&test.config),
-                        windows_sandbox_private_desktop: test
-                            .config
-                            .permissions
-                            .windows_sandbox_private_desktop,
+                        windows_sandbox_type: test.config.permissions.windows_sandbox_type,
                         use_legacy_landlock: test.config.features.use_legacy_landlock(),
                         exec_policy: Some(RequirementsExecPolicy::new(policy)),
+                        plugins: Default::default(),
                         mcp_policy: None,
                         network_policy: None,
                         selected_capability_roots: Vec::new(),

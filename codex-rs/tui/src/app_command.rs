@@ -1,3 +1,4 @@
+use std::fmt;
 use std::path::PathBuf;
 
 use codex_app_server_protocol::AskForApproval;
@@ -8,28 +9,115 @@ use codex_app_server_protocol::RequestId as AppServerRequestId;
 use codex_app_server_protocol::ReviewTarget;
 use codex_app_server_protocol::ToolRequestUserInputResponse;
 use codex_app_server_protocol::UserInput;
+use codex_app_server_protocol::UserVerificationErrorDetails;
+use codex_app_server_protocol::UserVerificationProof;
 use codex_config::types::ApprovalsReviewer;
+use codex_protocol::ThreadId;
 use codex_protocol::approvals::GuardianAssessmentEvent;
 use codex_protocol::config_types::CollaborationMode;
-use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary as ReasoningSummaryConfig;
-use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::models::ActivePermissionProfile;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use codex_protocol::request_permissions::RequestPermissionsResponse;
-use serde::Serialize;
+use codex_utils_path_uri::PathUri;
 use serde_json::Value;
 
+/// Keeps ICE credentials out of command diagnostics.
+/// Convert back to a string only at the media signaling boundary.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RealtimeSdp(String);
+
+impl From<String> for RealtimeSdp {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<RealtimeSdp> for String {
+    fn from(value: RealtimeSdp) -> Self {
+        value.0
+    }
+}
+
+impl fmt::Debug for RealtimeSdp {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("<redacted>")
+    }
+}
+
+/// Keeps spoken answers out of command diagnostics.
+/// Convert back to a string only at the app-server signaling boundary.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RealtimeSpeechText(String);
+
+impl From<String> for RealtimeSpeechText {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<RealtimeSpeechText> for String {
+    fn from(value: RealtimeSpeechText) -> Self {
+        value.0
+    }
+}
+
+impl RealtimeSpeechText {
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for RealtimeSpeechText {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("<redacted>")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloudSubmissionIntent {
+    /// Use the TUI's known turn for explicit operations such as safety retries.
+    UseKnownTurn,
+    /// Enter lets the server choose whether to start or steer the current turn.
+    StartOrSteer,
+    /// A message leaving the local queue starts a fresh turn.
+    StartIfIdle,
+    /// Use Cloud admission for answers, with steering enabled during a running turn.
+    QuestionAnswer { during_turn: bool },
+}
+
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum AppCommand {
     Interrupt,
     CleanBackgroundTerminals,
+    RealtimeConversationStart {
+        thread_id: ThreadId,
+        attempt_id: u64,
+        offer_sdp: RealtimeSdp,
+    },
+    RealtimeConversationStop {
+        thread_id: ThreadId,
+    },
+    RealtimeConversationSpeech {
+        thread_id: ThreadId,
+        attempt_id: u64,
+        input_generation: u64,
+        delivery_id: u64,
+        text: RealtimeSpeechText,
+    },
     RunUserShellCommand {
         command: String,
     },
     UserTurn {
+        turn_trigger: &'static str,
+        cloud_submission: CloudSubmissionIntent,
+        /// A faster-model retry must preserve Standard access across the fork.
+        daybreak_paused: bool,
+        client_user_message_id: String,
+        /// TUI-only picker selections. Never reconstructed from app-server input.
+        selected_cloud_threads: Vec<ThreadId>,
         items: Vec<UserInput>,
         cwd: PathBuf,
         approval_policy: AskForApproval,
@@ -41,7 +129,6 @@ pub(crate) enum AppCommand {
         service_tier: Option<Option<String>>,
         final_output_json_schema: Option<Value>,
         collaboration_mode: Option<CollaborationMode>,
-        personality: Option<Personality>,
     },
     OverrideTurnContext {
         cwd: Option<PathBuf>,
@@ -49,13 +136,11 @@ pub(crate) enum AppCommand {
         approvals_reviewer: Option<ApprovalsReviewer>,
         permission_profile: Option<PermissionProfile>,
         active_permission_profile: Option<ActivePermissionProfile>,
-        windows_sandbox_level: Option<WindowsSandboxLevel>,
         model: Option<String>,
         effort: Option<Option<ReasoningEffortConfig>>,
         summary: Option<ReasoningSummaryConfig>,
         service_tier: Option<Option<String>>,
         collaboration_mode: Option<CollaborationMode>,
-        personality: Option<Personality>,
     },
     ExecApproval {
         id: String,
@@ -73,17 +158,28 @@ pub(crate) enum AppCommand {
         content: Option<Value>,
         meta: Option<Value>,
     },
+    /// A sign-in reply can race resolution by another client.
+    ResolveAppSignIn {
+        server_name: String,
+        request_id: AppServerRequestId,
+        decision: McpServerElicitationAction,
+    },
+    ResolveUserVerification {
+        server_name: String,
+        request_id: AppServerRequestId,
+        response: UserVerificationResponse,
+    },
     UserInputAnswer {
-        id: String,
+        id: AppServerRequestId,
         response: ToolRequestUserInputResponse,
     },
     RequestPermissionsResponse {
-        id: String,
+        id: AppServerRequestId,
         response: RequestPermissionsResponse,
     },
     ReloadUserConfig,
     ListSkills {
-        cwds: Vec<PathBuf>,
+        cwd: PathUri,
         force_reload: bool,
     },
     Compact,
@@ -98,7 +194,30 @@ pub(crate) enum AppCommand {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UserVerificationResponse {
+    Accept { proof: UserVerificationProof },
+    Cancel,
+    Failed { error: UserVerificationErrorDetails },
+}
+
+/// Carries only a safe display message and the closed native error category.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UserVerificationFailure {
+    pub(crate) message: &'static str,
+    pub(crate) details: UserVerificationErrorDetails,
+}
+
 impl AppCommand {
+    pub(crate) fn realtime_thread_id(&self) -> Option<ThreadId> {
+        match self {
+            Self::RealtimeConversationStart { thread_id, .. }
+            | Self::RealtimeConversationStop { thread_id }
+            | Self::RealtimeConversationSpeech { thread_id, .. } => Some(*thread_id),
+            _ => None,
+        }
+    }
+
     pub(crate) fn interrupt() -> Self {
         Self::Interrupt
     }
@@ -113,6 +232,10 @@ impl AppCommand {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn user_turn(
+        turn_trigger: &'static str,
+        cloud_submission: CloudSubmissionIntent,
+        client_user_message_id: String,
+        selected_cloud_threads: Vec<ThreadId>,
         items: Vec<UserInput>,
         cwd: PathBuf,
         approval_policy: AskForApproval,
@@ -123,9 +246,13 @@ impl AppCommand {
         service_tier: Option<Option<String>>,
         final_output_json_schema: Option<Value>,
         collaboration_mode: Option<CollaborationMode>,
-        personality: Option<Personality>,
     ) -> Self {
         Self::UserTurn {
+            turn_trigger,
+            cloud_submission,
+            daybreak_paused: false,
+            client_user_message_id,
+            selected_cloud_threads,
             items,
             cwd,
             approval_policy,
@@ -137,7 +264,6 @@ impl AppCommand {
             service_tier,
             final_output_json_schema,
             collaboration_mode,
-            personality,
         }
     }
 
@@ -148,13 +274,11 @@ impl AppCommand {
         approvals_reviewer: Option<ApprovalsReviewer>,
         permission_profile: Option<PermissionProfile>,
         active_permission_profile: Option<ActivePermissionProfile>,
-        windows_sandbox_level: Option<WindowsSandboxLevel>,
         model: Option<String>,
         effort: Option<Option<ReasoningEffortConfig>>,
         summary: Option<ReasoningSummaryConfig>,
         service_tier: Option<Option<String>>,
         collaboration_mode: Option<CollaborationMode>,
-        personality: Option<Personality>,
     ) -> Self {
         Self::OverrideTurnContext {
             cwd,
@@ -162,13 +286,11 @@ impl AppCommand {
             approvals_reviewer,
             permission_profile,
             active_permission_profile,
-            windows_sandbox_level,
             model,
             effort,
             summary,
             service_tier,
             collaboration_mode,
-            personality,
         }
     }
 
@@ -204,12 +326,27 @@ impl AppCommand {
         }
     }
 
-    pub(crate) fn user_input_answer(id: String, response: ToolRequestUserInputResponse) -> Self {
+    pub(crate) fn resolve_user_verification(
+        server_name: String,
+        request_id: AppServerRequestId,
+        response: UserVerificationResponse,
+    ) -> Self {
+        Self::ResolveUserVerification {
+            server_name,
+            request_id,
+            response,
+        }
+    }
+
+    pub(crate) fn user_input_answer(
+        id: AppServerRequestId,
+        response: ToolRequestUserInputResponse,
+    ) -> Self {
         Self::UserInputAnswer { id, response }
     }
 
     pub(crate) fn request_permissions_response(
-        id: String,
+        id: AppServerRequestId,
         response: RequestPermissionsResponse,
     ) -> Self {
         Self::RequestPermissionsResponse { id, response }
@@ -219,8 +356,8 @@ impl AppCommand {
         Self::ReloadUserConfig
     }
 
-    pub(crate) fn list_skills(cwds: Vec<PathBuf>, force_reload: bool) -> Self {
-        Self::ListSkills { cwds, force_reload }
+    pub(crate) fn list_skills(cwd: PathUri, force_reload: bool) -> Self {
+        Self::ListSkills { cwd, force_reload }
     }
 
     pub(crate) fn compact() -> Self {
@@ -249,3 +386,7 @@ impl From<&AppCommand> for AppCommand {
         value.clone()
     }
 }
+
+#[cfg(test)]
+#[path = "app_command_tests.rs"]
+mod tests;

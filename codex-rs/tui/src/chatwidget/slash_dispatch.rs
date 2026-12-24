@@ -6,19 +6,24 @@
 //! slash-command recall follows the same submitted-input rule as ordinary text.
 
 use super::*;
+use crate::app::WindowsSandboxHost;
+use crate::app_event::ManagedWorktreeMode;
 use crate::app_event::ThreadGoalSetMode;
 use crate::bottom_pane::prompt_args::parse_slash_name;
+use crate::bottom_pane::prompt_args::slash_args_elements;
 use crate::bottom_pane::slash_commands::BuiltinCommandFlags;
 use crate::bottom_pane::slash_commands::ServiceTierCommand;
 use crate::bottom_pane::slash_commands::SlashCommandItem;
 use crate::bottom_pane::slash_commands::find_slash_command;
 use crate::goal_display::GOAL_USAGE;
 use crate::goal_files::GoalDraft;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlashCommandDispatchSource {
     Live,
     Queued,
+    QueuedPersistent,
 }
 
 struct PreparedSlashCommandArgs {
@@ -26,7 +31,7 @@ struct PreparedSlashCommandArgs {
     text_elements: Vec<TextElement>,
     pending_pastes: Vec<(String, String)>,
     local_images: Vec<LocalImageAttachment>,
-    remote_image_urls: Vec<String>,
+    remote_image_urls: Vec<Arc<str>>,
     mention_bindings: Vec<MentionBinding>,
     source: SlashCommandDispatchSource,
 }
@@ -39,6 +44,42 @@ const RAW_USAGE: &str = "Usage: /raw [on|off]";
 const USAGE_CHATGPT_LOGIN_REQUIRED: &str = "Sign in with ChatGPT to use /usage.";
 
 impl ChatWidget {
+    pub(crate) fn show_archive_confirmation(
+        &mut self,
+        side_thread_id: Option<ThreadId>,
+        warning: String,
+    ) {
+        self.bottom_pane.show_selection_view(SelectionViewParams {
+            title: Some("Archive this session?".to_string()),
+            view_id: Some(crate::bottom_pane::SESSION_CONFIRMATION_VIEW_ID),
+            require_full_confirmation: true,
+            subtitle: Some(warning),
+            footer_hint: Some(standard_popup_hint_line()),
+            items: vec![
+                SelectionItem {
+                    name: "No, don't archive".to_string(),
+                    description: Some("Return to the current session".to_string()),
+                    dismiss_on_select: true,
+                    ..Default::default()
+                },
+                SelectionItem {
+                    name: "Yes, archive".to_string(),
+                    description: Some("Archive this session now".to_string()),
+                    on_accept_key: Some(Box::new(move |tx, key| {
+                        tx.send(match side_thread_id {
+                            Some(thread_id) => AppEvent::ArchiveSideThread { thread_id, key },
+                            None => AppEvent::ArchiveCurrentThread,
+                        });
+                    })),
+                    dismiss_on_select: true,
+                    ..Default::default()
+                },
+            ],
+            ..SelectionViewParams::confirmation()
+        });
+        self.request_redraw();
+    }
+
     /// Dispatch a bare slash command and record its staged local-history entry.
     ///
     /// The composer stages history before returning `InputResult::Command`; this wrapper commits
@@ -46,7 +87,7 @@ impl ChatWidget {
     /// rule as normal text.
     pub(super) fn handle_slash_command_dispatch(&mut self, cmd: SlashCommand) {
         self.dispatch_command(cmd);
-        if cmd == SlashCommand::Goal {
+        if cmd == SlashCommand::Goal && !self.persistent_mode_available() {
             self.bottom_pane.drain_pending_submission_state();
         }
         self.bottom_pane.record_pending_slash_command_history();
@@ -62,6 +103,7 @@ impl ChatWidget {
             self.bottom_pane.record_pending_slash_command_history();
             return;
         }
+        self.picker_usage_mut().record_command(&command.name);
         self.toggle_service_tier_from_ui(command);
         self.bottom_pane.record_pending_slash_command_history();
     }
@@ -79,6 +121,54 @@ impl ChatWidget {
     ) {
         self.dispatch_command_with_args(cmd, args, text_elements);
         self.bottom_pane.record_pending_slash_command_history();
+    }
+
+    /// Re-anchor the local daemon's sandbox at the session cwd. A profile ID
+    /// cannot carry extra runtime roots or permissions from a remote executor.
+    pub(super) fn local_workspace_permissions(
+        &self,
+    ) -> Option<&crate::legacy_core::config::Permissions> {
+        if !self.remote_connection.as_ref()?.is_local_daemon {
+            return None;
+        }
+        let matches_workspace = match &self.default_environment_cwd {
+            // History and inferred sessions can borrow another thread's settings.
+            Some(only) => {
+                self.thread_settings_confirmed
+                    && !self.read_only_history
+                    && only.is_server_local
+                    && only.cwd_is_only_root
+                    && only.path.to_path_buf() == self.session_cwd().to_path_buf()
+            }
+            // Before thread creation, the TUI only has the startup workspace.
+            None => {
+                self.thread_id().is_none()
+                    && self.session_workspace_roots() == std::slice::from_ref(self.session_cwd())
+            }
+        };
+        // command/exec can reload a profile by ID, but cannot replay the
+        // permission definitions that thread/start received from CLI flags.
+        if !matches_workspace
+            || self
+                .config
+                .config_layer_stack
+                .layers_high_to_low()
+                .any(|layer| {
+                    matches!(layer.name, codex_config::ConfigLayerSource::SessionFlags)
+                        && ["permissions", "sandbox_workspace_write", "network"]
+                            .iter()
+                            .any(|key| layer.config.get(*key).is_some())
+                })
+        {
+            return None;
+        }
+        Some(&self.config.permissions)
+    }
+
+    pub(crate) fn diff_permission_profile(&self) -> Option<String> {
+        self.local_workspace_permissions()?
+            .active_permission_profile()
+            .map(|profile| profile.id)
     }
 
     fn apply_plan_slash_command(&mut self) -> bool {
@@ -110,8 +200,17 @@ impl ChatWidget {
         self.request_redraw();
         self.app_event_tx.send(AppEvent::StartSide {
             parent_thread_id,
+            mode: if user_message.is_some() {
+                crate::app_event::SideStartMode::New
+            } else {
+                crate::app_event::SideStartMode::Reuse
+            },
             user_message,
         });
+    }
+
+    pub(crate) fn sidebar_chooser_available(&self) -> bool {
+        !self.review.is_review_mode && !self.is_external_writer_view()
     }
 
     fn request_empty_side_conversation(&mut self, cmd: SlashCommand) {
@@ -131,110 +230,225 @@ impl ChatWidget {
             .send(AppEvent::RawOutputModeChanged { enabled });
     }
 
-    fn slash_command_blocked_by_active_task(&self, cmd: SlashCommand) -> bool {
+    fn slash_command_blocked_by_active_task(
+        &self,
+        cmd: SlashCommand,
+        source: SlashCommandDispatchSource,
+    ) -> bool {
+        if cmd.switches_session() {
+            // Only a started turn stays subscribed when navigating away.
+            let busy = self.turn_lifecycle.is_running_or_admitted() || self.review.is_review_mode;
+            let resumable =
+                self.is_agent_turn_running() && self.thread_id.is_some() && !self.config.ephemeral;
+            return self.has_pending_submission()
+                || self.pending_image_submission.is_some()
+                || (busy && !self.read_only_history && !resumable);
+        }
+
+        if source == SlashCommandDispatchSource::Live && cmd.queues_during_task() {
+            if self.blocks_direct_input || self.turn_lifecycle.is_persistent_turn() {
+                return true;
+            }
+            if cmd == SlashCommand::Review {
+                return if self.is_user_turn_pending_or_running() {
+                    // Review instructions have no image field. Keep the draft intact.
+                    !self.bottom_pane.composer_local_images().is_empty()
+                        || !self.bottom_pane.remote_image_urls().is_empty()
+                } else {
+                    self.input_queue.has_queued_follow_up_messages()
+                };
+            }
+            return false;
+        }
+
         (!cmd.available_during_task()
             && (self.turn_lifecycle.agent_turn_running
                 || self.review.is_review_mode
                 || (self.bottom_pane.is_task_running()
                     && (self.mcp_startup_status.is_none()
                         || self.input_queue.user_turn_pending_start))))
-            || (matches!(cmd, SlashCommand::Resume | SlashCommand::Cd)
-                && (self.input_queue.user_turn_pending_start
-                    || self.turn_lifecycle.agent_turn_running))
+            || (cmd == SlashCommand::Cd && self.input_queue.user_turn_pending_start)
             || (cmd == SlashCommand::Export && self.input_queue.suppress_queue_autosend)
     }
 
-    pub(super) fn dispatch_command(&mut self, cmd: SlashCommand) {
-        self.flush_completed_command_activity();
+    pub(crate) fn dispatch_command(&mut self, cmd: SlashCommand) {
+        self.dispatch_command_from_source(cmd, SlashCommandDispatchSource::Live);
+    }
+
+    fn dispatch_command_from_source(
+        &mut self,
+        cmd: SlashCommand,
+        source: SlashCommandDispatchSource,
+    ) {
+        if cmd == SlashCommand::Pets && !self.pets_enabled() {
+            return;
+        }
         if !self.ensure_slash_command_allowed_in_side_conversation(cmd) {
             return;
         }
         if !self.ensure_side_command_allowed_outside_review(cmd) {
             return;
         }
-        if self.slash_command_blocked_by_active_task(cmd) {
+        // The full-screen picker stops polling for approvals. Named resumes skip it.
+        if self.slash_command_blocked_by_active_task(cmd, source)
+            || (cmd == SlashCommand::Resume && self.is_agent_turn_running())
+        {
             let message = format!(
                 "'/{}' is disabled while a task is in progress.",
                 cmd.command()
             );
             self.add_to_history(history_cell::new_error_event(message));
-            self.bottom_pane.drain_pending_submission_state();
+            // Retain attachments when the composer has deferred consuming the draft.
+            if self.bottom_pane.composer_text().is_empty() {
+                self.bottom_pane.drain_pending_submission_state();
+            }
             self.request_redraw();
             return;
         }
 
+        if source == SlashCommandDispatchSource::Live && cmd.requires_dispatch_validation() {
+            self.bottom_pane
+                .set_composer_text(String::new(), Vec::new(), Vec::new());
+            if cmd.switches_session() || cmd == SlashCommand::Review {
+                self.bottom_pane.drain_pending_submission_state();
+            }
+            if self.composer_is_vim_enabled() {
+                self.bottom_pane.enable_vim_in_insert_mode();
+            }
+            if cmd.queues_during_task() && self.is_user_turn_pending_or_running() {
+                let input = format!("/{}", cmd.command()).into();
+                self.queue_user_message_with_options(
+                    input,
+                    QueuedInputAction::ParseSlash,
+                    Vec::new(),
+                );
+                return;
+            }
+        }
+        // Bare /cd delegates to the inline argument dispatcher.
+        if cmd != SlashCommand::Cd {
+            self.picker_usage_mut().record_command(cmd.command());
+        }
+
         match cmd {
-            SlashCommand::Feedback => {
-                if !self.config.feedback_enabled {
-                    let params = crate::bottom_pane::feedback_disabled_params();
-                    self.bottom_pane.show_selection_view(params);
-                    self.request_redraw();
+            SlashCommand::Daybreak => {
+                if !self.config.features.enabled(Feature::CliDaybreak) {
                     return;
                 }
-                // Step 1: pick a category (UI built in feedback_view)
-                let params =
-                    crate::bottom_pane::feedback_selection_params(self.app_event_tx.clone());
-                self.bottom_pane.show_selection_view(params);
-                self.request_redraw();
+                let (model, _) = self.selected_model_and_effort();
+                if self.model_requires_daybreak(&model) {
+                    self.add_info_message(
+                        format!("{model} requires Daybreak. Use /model to choose a model with Standard access."),
+                        /*hint*/ None,
+                    );
+                    return;
+                }
+                if !self.daybreak_enabled {
+                    if !self.daybreak_account_eligible() {
+                        self.add_error_message("Daybreak requires the OpenAI provider with either ChatGPT sign-in or an API key with Daybreak support enabled.".into());
+                        return;
+                    }
+                    if !crate::daybreak::available(self.model_catalog.models()) {
+                        if crate::daybreak::availability(self.model_catalog.models()) == Some(false)
+                        {
+                            self.add_info_message(
+                                "Daybreak is not available for this account. Apply at https://openai.com/form/enterprise-trusted-access-for-cyber/. Learn more at https://help.openai.com/en/articles/20001326.".into(),
+                                /*hint*/ None,
+                            );
+                        } else {
+                            self.add_error_message("Daybreak availability could not be determined from the connected host's model catalog.".into());
+                        }
+                        return;
+                    }
+                }
+                let Some(thread_id) = self.thread_id else {
+                    self.add_error_message(
+                        "Daybreak is unavailable until the thread starts.".into(),
+                    );
+                    return;
+                };
+                self.app_event_tx.send(AppEvent::PersistDaybreakSelection {
+                    thread_id,
+                    enabled: !self.daybreak_enabled,
+                });
+            }
+            SlashCommand::Feedback => {
+                self.app_event_tx.send(AppEvent::OpenFeedback);
             }
             SlashCommand::New => {
-                self.app_event_tx.send(AppEvent::NewSession { name: None });
+                self.show_session_checkout_picker(ManagedWorktreeMode::New, /*name*/ None);
             }
             SlashCommand::Archive => {
-                self.bottom_pane.show_selection_view(SelectionViewParams {
-                    title: Some("Archive this session?".to_string()),
-                    subtitle: Some(
-                        "Are you sure? This will archive the current session and exit Codex"
-                            .to_string(),
-                    ),
-                    footer_hint: Some(standard_popup_hint_line()),
-                    items: vec![
-                        SelectionItem {
-                            name: "No, don't archive".to_string(),
-                            description: Some("Return to the current session".to_string()),
-                            dismiss_on_select: true,
-                            ..Default::default()
-                        },
-                        SelectionItem {
-                            name: "Yes, archive and exit".to_string(),
-                            description: Some("Archive this session now".to_string()),
-                            actions: vec![Box::new(|tx| {
-                                tx.send(AppEvent::ArchiveCurrentThread);
-                            })],
-                            dismiss_on_select: true,
-                            ..Default::default()
-                        },
-                    ],
-                    ..Default::default()
-                });
-                self.request_redraw();
+                if self.active_side_conversation {
+                    if let Some(target) = self.thread_id {
+                        self.app_event_tx.send(AppEvent::RequestSideArchive(target));
+                    }
+                    return;
+                }
+                let warning = if self.bottom_pane.is_task_running() {
+                    "This will stop the current turn and archive the session."
+                } else {
+                    "Are you sure? This will archive the current session"
+                };
+                self.show_archive_confirmation(/*side_thread_id*/ None, warning.to_string());
             }
-            SlashCommand::Delete => {
+            SlashCommand::Logout if !self.is_user_turn_pending_or_running() => {
+                self.app_event_tx.send(AppEvent::Logout);
+            }
+            SlashCommand::Delete | SlashCommand::Logout => {
+                let logout = cmd == SlashCommand::Logout;
+                let running = self.is_user_turn_pending_or_running();
+                let (title, warning, cancel, confirm, description) = if logout {
+                    (
+                        "Log out of Codex?",
+                        "This will exit Codex and may stop the current turn.",
+                        "No, stay signed in",
+                        "Yes, log out",
+                        "Sign out and exit Codex",
+                    )
+                } else {
+                    (
+                        "Delete this session?",
+                        if running {
+                            "Stops the current turn and deletes this session, subagents and saved side chats. Cannot be undone."
+                        } else {
+                            "Also deletes subagents and saved side chats. Cannot be undone."
+                        },
+                        "No, keep this session",
+                        "Yes, delete and return to command center",
+                        "Permanently delete this session now",
+                    )
+                };
                 self.bottom_pane.show_selection_view(SelectionViewParams {
-                    title: Some("Delete this session?".to_string()),
-                    subtitle: Some(
-                        "Cannot be undone. Subagent threads will also be deleted.".to_string(),
-                    ),
+                    title: Some(title.to_string()),
+                    subtitle: Some(warning.to_string()),
+                    view_id: Some(crate::bottom_pane::SESSION_CONFIRMATION_VIEW_ID),
+                    require_full_confirmation: true,
                     footer_hint: Some(standard_popup_hint_line()),
                     items: vec![
                         SelectionItem {
-                            name: "No, keep this session".to_string(),
+                            name: cancel.to_string(),
                             description: Some("Return to the current session".to_string()),
                             dismiss_on_select: true,
                             ..Default::default()
                         },
                         SelectionItem {
-                            name: "Yes, delete and exit".to_string(),
-                            description: Some("Permanently delete this session now".to_string()),
-                            actions: vec![Box::new(|tx| {
-                                tx.send(AppEvent::DeleteCurrentThread);
+                            name: confirm.to_string(),
+                            description: Some(description.to_string()),
+                            actions: vec![Box::new(move |tx| {
+                                tx.send(if logout {
+                                    AppEvent::Logout
+                                } else {
+                                    AppEvent::DeleteCurrentThread
+                                });
                             })],
                             dismiss_on_select: true,
                             ..Default::default()
                         },
                     ],
-                    ..Default::default()
+                    ..SelectionViewParams::confirmation()
                 });
+                self.input_queue.wait_for_picker = running;
                 self.request_redraw();
             }
             SlashCommand::Clear => {
@@ -244,8 +458,10 @@ impl ChatWidget {
                 self.app_event_tx.send(AppEvent::OpenResumePicker);
             }
             SlashCommand::Fork => {
-                self.app_event_tx
-                    .send(AppEvent::ForkCurrentSession { name: None });
+                self.show_session_checkout_picker(ManagedWorktreeMode::Fork, /*name*/ None);
+            }
+            SlashCommand::Worktree => {
+                self.show_managed_worktree_picker();
             }
             SlashCommand::App => {
                 let Some(thread_id) = self.thread_id else {
@@ -270,6 +486,13 @@ impl ChatWidget {
                 if !self.bottom_pane.is_task_running() {
                     self.bottom_pane.set_task_running(/*running*/ true);
                 }
+                self.bottom_pane.ensure_status_indicator();
+                self.set_status(
+                    compaction::COMPACTION_HEADER.to_string(),
+                    Some(compaction::COMPACTION_DETAILS.to_string()),
+                    StatusDetailsCapitalization::Preserve,
+                    STATUS_DETAILS_DEFAULT_MAX_LINES,
+                );
                 self.input_queue.user_turn_pending_start = true;
                 self.app_event_tx.compact();
             }
@@ -285,9 +508,7 @@ impl ChatWidget {
             }
             SlashCommand::Review => {
                 self.open_review_popup();
-                if self.mcp_startup_status.is_some() {
-                    self.defer_input_until_settings_applied();
-                }
+                self.input_queue.wait_for_picker = true;
             }
             SlashCommand::Rename => {
                 self.session_telemetry
@@ -298,12 +519,18 @@ impl ChatWidget {
                 self.open_model_popup();
                 self.defer_input_until_settings_applied();
             }
-            SlashCommand::Personality => {
-                self.open_personality_popup();
-                self.defer_input_until_settings_applied();
+            SlashCommand::Presets => {
+                self.open_quick_dial_menu();
             }
             SlashCommand::Plan => {
                 self.apply_plan_slash_command();
+            }
+            SlashCommand::Persistent => self.handle_persistent_command(cmd),
+            SlashCommand::Goal
+                if source != SlashCommandDispatchSource::Queued
+                    && self.persistent_mode_available() =>
+            {
+                self.handle_persistent_command(cmd);
             }
             SlashCommand::Goal => {
                 if !self.config.features.enabled(Feature::Goals) {
@@ -320,9 +547,21 @@ impl ChatWidget {
                     );
                 }
             }
+            SlashCommand::Voice => {
+                self.app_event_tx.send(AppEvent::VoiceControl {
+                    thread_id: self.thread_id(),
+                    control: crate::app_event::VoiceControl::Toggle,
+                });
+            }
             SlashCommand::Side | SlashCommand::Btw => {
                 self.request_empty_side_conversation(cmd);
             }
+            SlashCommand::Dot => self
+                .app_event_tx
+                .send(AppEvent::Dot(crate::dot::Event::Open(
+                    /*target*/ None,
+                    crate::dot::OpenOrigin::Conversation,
+                ))),
             SlashCommand::Agents => {
                 self.app_event_tx.send(AppEvent::OpenAgentsOverview);
             }
@@ -330,8 +569,10 @@ impl ChatWidget {
                 self.app_event_tx.send(AppEvent::OpenAgentPicker);
             }
             SlashCommand::Permissions => {
-                self.open_permissions_popup();
-                self.defer_input_until_settings_applied();
+                // Hold queued prompts while the app checks whether it can open the menu.
+                self.set_queue_autosend_suppressed(/*suppressed*/ true);
+                self.permission_popup_pending = true;
+                self.app_event_tx.send(AppEvent::OpenPermissionsPopup);
             }
             SlashCommand::Vim => {
                 self.toggle_vim_mode_and_notify();
@@ -342,11 +583,7 @@ impl ChatWidget {
             SlashCommand::ElevateSandbox => {
                 #[cfg(target_os = "windows")]
                 {
-                    let windows_sandbox_level =
-                        crate::windows_sandbox::level_from_config(&self.config);
-                    let windows_degraded_sandbox_enabled =
-                        matches!(windows_sandbox_level, WindowsSandboxLevel::RestrictedToken);
-                    if !windows_degraded_sandbox_enabled {
+                    if !self.builtin_command_flags().allow_elevate_sandbox {
                         // This command should not be visible/recognized outside degraded mode,
                         // but guard anyway in case something dispatches it directly.
                         return;
@@ -391,11 +628,6 @@ impl ChatWidget {
                     // Not supported; on non-Windows this command should never be reachable.
                 }
             }
-            SlashCommand::SandboxReadRoot => {
-                self.add_error_message(
-                    "Usage: /sandbox-add-read-dir <absolute-directory-path>".to_string(),
-                );
-            }
             SlashCommand::Experimental => {
                 self.open_experimental_popup();
             }
@@ -408,9 +640,6 @@ impl ChatWidget {
             SlashCommand::Quit | SlashCommand::Exit => {
                 self.request_quit_without_confirmation();
             }
-            SlashCommand::Logout => {
-                self.app_event_tx.send(AppEvent::Logout);
-            }
             SlashCommand::Copy => {
                 self.show_copy_picker();
             }
@@ -421,30 +650,11 @@ impl ChatWidget {
                 let enabled = self.toggle_raw_output_mode_and_notify();
                 self.emit_raw_output_mode_changed(enabled);
             }
+            SlashCommand::Tui => self.show_tui_mode_picker(),
             SlashCommand::Diff => {
-                self.add_diff_in_progress();
-                let tx = self.app_event_tx.clone();
-                let runner = self.workspace_command_runner.clone();
-                let cwd = self
-                    .current_cwd
-                    .clone()
-                    .unwrap_or_else(|| self.config.cwd.to_path_buf());
-                tokio::spawn(async move {
-                    let text = match runner {
-                        Some(runner) => match get_git_diff(runner.as_ref(), &cwd).await {
-                            Ok((is_git_repo, diff_text)) => {
-                                if is_git_repo {
-                                    diff_text
-                                } else {
-                                    "`/diff` — _not inside a git repository_".to_string()
-                                }
-                            }
-                            Err(e) => format!("Failed to compute diff: {e}"),
-                        },
-                        None => "Failed to compute diff: workspace command runner unavailable"
-                            .to_string(),
-                    };
-                    tx.send(AppEvent::DiffResult(cwd, text));
+                self.app_event_tx.send(AppEvent::OpenDiff {
+                    thread_id: self.thread_id(),
+                    cwd: self.session_cwd().clone(),
                 });
             }
             SlashCommand::Mention => {
@@ -460,19 +670,18 @@ impl ChatWidget {
             SlashCommand::Hooks => {
                 self.add_hooks_output();
             }
+            SlashCommand::Daemon => self.app_event_tx.send(AppEvent::OpenDaemonMenu),
+            SlashCommand::Rc => self.app_event_tx.send(AppEvent::RemoteControl(
+                crate::app::remote_control::Action::Menu,
+            )),
+            SlashCommand::Warnings => self.app_event_tx.send(AppEvent::OpenWarnings),
             SlashCommand::Status => {
-                if self.should_prefetch_rate_limits() {
-                    let request_id = self.next_status_refresh_request_id;
-                    self.next_status_refresh_request_id =
-                        self.next_status_refresh_request_id.wrapping_add(1);
-                    self.add_status_output(/*refreshing_rate_limits*/ true, Some(request_id));
+                let quota_request = self.rate_limit_source().map(|_| uuid::Uuid::new_v4());
+                self.show_status(quota_request);
+                if let Some(request_id) = quota_request {
                     self.app_event_tx.send(AppEvent::RefreshRateLimits {
                         origin: RateLimitRefreshOrigin::StatusCommand { request_id },
                     });
-                } else {
-                    self.add_status_output(
-                        /*refreshing_rate_limits*/ false, /*request_id*/ None,
-                    );
                 }
             }
             SlashCommand::Cd => {
@@ -480,7 +689,10 @@ impl ChatWidget {
             }
             SlashCommand::Pwd => {
                 self.add_info_message(
-                    format!("Current working directory: {}", self.config.cwd.display()),
+                    format!(
+                        "Current working directory: {}",
+                        self.session_cwd().inferred_native_path_string()
+                    ),
                     /*hint*/ None,
                 );
             }
@@ -500,6 +712,12 @@ impl ChatWidget {
             }
             SlashCommand::Statusline => {
                 self.open_status_line_setup();
+            }
+            SlashCommand::Config => {
+                self.config_panel_reasoning_summary = None;
+                self.open_config_panel();
+                self.app_event_tx
+                    .send(AppEvent::RefreshConfigReasoningSummary);
             }
             SlashCommand::Theme => {
                 self.open_theme_picker();
@@ -526,7 +744,15 @@ impl ChatWidget {
                 self.add_connectors_output();
             }
             SlashCommand::Plugins => {
-                self.add_plugins_output();
+                if self.thread_params_mode == crate::ThreadParamsMode::Cloud
+                    && self.config.features.enabled(Feature::Plugins)
+                {
+                    self.open_cloud_plugins_popup();
+                    self.defer_input_until_settings_applied();
+                    self.app_event_tx.send(AppEvent::RefreshPluginMentions);
+                } else {
+                    self.add_plugins_output();
+                }
             }
             SlashCommand::Rollout => {
                 if let Some(path) = self.rollout_path() {
@@ -542,31 +768,31 @@ impl ChatWidget {
                 }
             }
             SlashCommand::TestApproval => {
-                use std::collections::HashMap;
-
                 use crate::approval_events::ApplyPatchApprovalRequestEvent;
-                use crate::diff_model::FileChange;
+                use codex_app_server_protocol::PatchChangeKind;
 
                 self.on_apply_patch_approval_request(
                     "1".to_string(),
                     ApplyPatchApprovalRequestEvent {
                         call_id: "1".to_string(),
                         turn_id: "turn-1".to_string(),
-                        changes: HashMap::from([
-                            (
-                                PathBuf::from("/tmp/test.txt"),
-                                FileChange::Add {
-                                    content: "test".to_string(),
-                                },
-                            ),
-                            (
-                                PathBuf::from("/tmp/test2.txt"),
-                                FileChange::Update {
-                                    unified_diff: "+test\n-test2".to_string(),
+                        changes: vec![
+                            FileUpdateChange {
+                                path: "/tmp/test.txt".into(),
+                                path_uri: None,
+                                kind: PatchChangeKind::Add,
+                                diff: "test".into(),
+                            },
+                            FileUpdateChange {
+                                path: "/tmp/test2.txt".into(),
+                                path_uri: None,
+                                kind: PatchChangeKind::Update {
                                     move_path: None,
+                                    move_path_uri: None,
                                 },
-                            ),
-                        ]),
+                                diff: "+test\n-test2".into(),
+                            },
+                        ],
                         reason: None,
                         grant_root: Some(PathBuf::from("/tmp")),
                     },
@@ -586,6 +812,9 @@ impl ChatWidget {
         args: String,
         text_elements: Vec<TextElement>,
     ) {
+        if cmd == SlashCommand::Pets && !self.pets_enabled() {
+            return;
+        }
         if !self.ensure_slash_command_allowed_in_side_conversation(cmd) {
             return;
         }
@@ -596,7 +825,7 @@ impl ChatWidget {
             self.dispatch_command(cmd);
             return;
         }
-        if self.slash_command_blocked_by_active_task(cmd) {
+        if self.slash_command_blocked_by_active_task(cmd, SlashCommandDispatchSource::Live) {
             let message = format!(
                 "'/{}' is disabled while a task is in progress.",
                 cmd.command()
@@ -619,7 +848,7 @@ impl ChatWidget {
                     args,
                     text_elements,
                     pending_pastes: self.bottom_pane.composer_pending_pastes(),
-                    local_images: self.bottom_pane.composer_local_images(),
+                    local_images: self.bottom_pane.composer_local_images().to_vec(),
                     remote_image_urls: self.bottom_pane.remote_image_urls(),
                     mention_bindings: Vec::new(),
                     source: SlashCommandDispatchSource::Live,
@@ -633,6 +862,14 @@ impl ChatWidget {
         else {
             return;
         };
+        if (cmd.queues_during_task() && self.is_user_turn_pending_or_running())
+            || (cmd == SlashCommand::Plan && !self.is_session_configured())
+        {
+            let mut input = self.user_message_from_submission(prepared_args, prepared_elements);
+            input.prepend_prefix(&format!("/{} ", cmd.command()));
+            self.queue_user_message_with_options(input, QueuedInputAction::ParseSlash, Vec::new());
+            return;
+        }
         self.dispatch_prepared_command_with_args(
             cmd,
             PreparedSlashCommandArgs {
@@ -665,6 +902,9 @@ impl ChatWidget {
             .set_composer_text(String::new(), Vec::new(), Vec::new());
         self.bottom_pane.set_composer_pending_pastes(Vec::new());
         self.bottom_pane.drain_pending_submission_state();
+        if self.bottom_pane.composer_is_vim_enabled() {
+            self.bottom_pane.enable_vim_in_insert_mode();
+        }
     }
 
     fn prepared_inline_user_message(
@@ -672,7 +912,7 @@ impl ChatWidget {
         args: String,
         text_elements: Vec<TextElement>,
         mut local_images: Vec<LocalImageAttachment>,
-        mut remote_image_urls: Vec<String>,
+        mut remote_image_urls: Vec<Arc<str>>,
         mut mention_bindings: Vec<MentionBinding>,
         source: SlashCommandDispatchSource,
     ) -> UserMessage {
@@ -707,11 +947,42 @@ impl ChatWidget {
             source,
         } = prepared;
         let trimmed = args.trim();
+        if trimmed.is_empty() {
+            self.dispatch_command_from_source(cmd, source);
+            return;
+        }
+        self.picker_usage_mut().record_command(cmd.command());
         match cmd {
-            SlashCommand::Export if trimmed.is_empty() => self.show_transcript_export_popup(),
+            SlashCommand::Rc => self.add_error_message(
+                "Open /rc and choose Disable to turn off remote control.".into(),
+            ),
+            SlashCommand::Model if !trimmed.is_empty() => {
+                self.handle_model_command_args(trimmed);
+                self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+            }
+            SlashCommand::Title => {
+                self.handle_terminal_title_command_args(trimmed);
+                self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+            }
+            SlashCommand::Statusline => {
+                self.handle_status_line_command_args(trimmed);
+                self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+            }
+            SlashCommand::Permissions
+                if self.windows_sandbox_local_server
+                    && self.windows_sandbox_host != WindowsSandboxHost::Remote
+                    && self.windows_sandbox_config.requirements.is_none() =>
+            {
+                self.set_queue_autosend_suppressed(/*suppressed*/ true);
+                self.app_event_tx.send(AppEvent::ResolvePermissionProfile {
+                    profile_id: trimmed.to_string(),
+                });
+            }
+            SlashCommand::Permissions => self.select_permission_profile(trimmed),
             SlashCommand::Export => {
                 self.set_queue_autosend_suppressed(/*suppressed*/ true);
                 self.app_event_tx.send(AppEvent::ExportTranscript {
+                    loaded_only: self.is_user_turn_pending_or_running(),
                     destination: crate::app_event::TranscriptExportDestination::File(
                         PathBuf::from(trimmed),
                     ),
@@ -723,25 +994,92 @@ impl ChatWidget {
             }
             SlashCommand::Usage => {
                 if self.ensure_usage_command_available() {
-                    match tokens::TokenActivityView::parse(trimmed) {
-                        Some(view) => self.add_token_activity_output(view),
+                    match crate::analytics::TokenActivityView::parse(trimmed) {
+                        Some(view) => self
+                            .app_event_tx
+                            .send(AppEvent::OpenAnalytics { view: Some(view) }),
+                        None if crate::analytics::member_usage_hidden() => {
+                            self.add_error_message("Usage: /usage".to_string());
+                        }
                         None => self.add_error_message(
                             "Usage: /usage [daily|weekly|cumulative]".to_string(),
                         ),
                     }
                 }
             }
+            SlashCommand::Voice => match trimmed.to_ascii_lowercase().as_str() {
+                "settings" => self.app_event_tx.send(AppEvent::OpenRealtimeSettings),
+                "mute" => self.app_event_tx.send(AppEvent::VoiceControl {
+                    thread_id: self.thread_id(),
+                    control: crate::app_event::VoiceControl::Mute,
+                }),
+                "stop" => self.app_event_tx.send(AppEvent::VoiceControl {
+                    thread_id: self.thread_id(),
+                    control: crate::app_event::VoiceControl::Stop,
+                }),
+                _ => self.add_error_message("Usage: /voice [settings|mute|stop]".to_string()),
+            },
             SlashCommand::Ide => {
                 self.handle_ide_command_args(trimmed);
             }
-            SlashCommand::Mcp => match trimmed.to_ascii_lowercase().as_str() {
-                "verbose" => self.add_mcp_output(McpServerStatusDetail::Full),
-                _ => self.add_error_message("Usage: /mcp [verbose]".to_string()),
-            },
+            SlashCommand::Mcp => {
+                if trimmed.eq_ignore_ascii_case("verbose") {
+                    self.add_mcp_output(McpServerStatusDetail::Full);
+                } else if let Some((command, name)) = trimmed.split_once(' ')
+                    && command.eq_ignore_ascii_case("login")
+                    && !name.trim().is_empty()
+                {
+                    if let Some(thread_id) = self.thread_id {
+                        // Keep the old name-only syntax intact, including spaces and quotes.
+                        let (name, environment_id) = if name.split_whitespace().any(|word| {
+                            word == "--environment" || word.starts_with("--environment=")
+                        }) {
+                            let args = match super::slash_command_args::parse_settings(
+                                name,
+                                SlashCommand::Mcp,
+                            ) {
+                                Ok(args) => args,
+                                Err(error) => {
+                                    self.add_error_message(error);
+                                    return;
+                                }
+                            };
+                            if args.positionals.is_empty() {
+                                self.add_error_message(
+                                    "Usage: /mcp login <name> [--environment <id>]".to_string(),
+                                );
+                                return;
+                            }
+                            (
+                                args.positionals.join(" "),
+                                args.value("--environment").map(str::to_owned),
+                            )
+                        } else {
+                            (name.trim().to_string(), None)
+                        };
+                        self.app_event_tx.send(AppEvent::StartMcpLogin {
+                            name,
+                            environment_id,
+                            thread_id,
+                        });
+                    } else {
+                        self.add_error_message(
+                            "MCP sign-in requires an active session.".to_string(),
+                        );
+                    }
+                } else {
+                    self.add_error_message(
+                        "Usage: /mcp [verbose | login <name> [--environment <id>]]".to_string(),
+                    );
+                }
+            }
             SlashCommand::Keymap => match trimmed.to_ascii_lowercase().as_str() {
                 "" => self.open_keymap_picker(),
                 "debug" => {
-                    match crate::keymap::RuntimeKeymap::from_config(&self.config.tui_keymap) {
+                    match crate::keymap::RuntimeKeymap::for_session(
+                        &self.local_settings.tui.keymap,
+                        self.local_settings.workspace_enabled(self.config_ref()),
+                    ) {
                         Ok(runtime_keymap) => self.open_keymap_debug(&runtime_keymap),
                         Err(err) => {
                             self.add_error_message(format!(
@@ -776,9 +1114,10 @@ impl ChatWidget {
                 self.app_event_tx.set_thread_name(name);
             }
             SlashCommand::New if !trimmed.is_empty() => {
-                self.app_event_tx.send(AppEvent::NewSession {
-                    name: Some(trimmed.to_string()),
-                });
+                self.show_session_checkout_picker(
+                    ManagedWorktreeMode::New,
+                    Some(trimmed.to_string()),
+                );
             }
             SlashCommand::Clear if !trimmed.is_empty() => {
                 self.app_event_tx.send(AppEvent::ClearUi {
@@ -786,14 +1125,12 @@ impl ChatWidget {
                 });
             }
             SlashCommand::Fork if !trimmed.is_empty() => {
-                self.app_event_tx.send(AppEvent::ForkCurrentSession {
-                    name: Some(trimmed.to_string()),
-                });
+                self.show_session_checkout_picker(
+                    ManagedWorktreeMode::Fork,
+                    Some(trimmed.to_string()),
+                );
             }
             SlashCommand::Plan if !trimmed.is_empty() => {
-                if !self.apply_plan_slash_command() {
-                    return;
-                }
                 let mut user_message = self.prepared_inline_user_message(
                     args,
                     text_elements,
@@ -802,34 +1139,24 @@ impl ChatWidget {
                     mention_bindings,
                     source,
                 );
-                if !self.is_session_configured()
-                    || self.current_model().trim().is_empty()
-                    || (!self.current_model_supports_images()
-                        && (!user_message.local_images.is_empty()
-                            || !user_message.remote_image_urls.is_empty()))
-                {
-                    const PLAN_PREFIX: &str = "/plan ";
-                    user_message.text.insert_str(0, PLAN_PREFIX);
-                    for element in &mut user_message.text_elements {
-                        element.byte_range.start += PLAN_PREFIX.len();
-                        element.byte_range.end += PLAN_PREFIX.len();
-                    }
+                if !self.apply_plan_slash_command() {
+                    user_message.prepend_prefix("/plan ");
+                    self.restore_user_message_to_composer(user_message);
+                    return;
                 }
-                if self.is_session_configured() {
-                    self.reasoning_buffer.clear();
-                    self.reasoning_header = None;
-                    self.reasoning_summary_parts.clear();
-                    self.set_status_header(String::from("Working"));
-                    self.submit_user_message_with_shell_escape_policy(
-                        user_message,
-                        ShellEscapePolicy::Disallow,
-                    );
-                } else {
-                    self.queue_user_message_with_options(
-                        user_message,
-                        QueuedInputAction::ParseSlash,
-                        Vec::new(),
-                    );
+                self.reasoning_buffer.clear();
+                self.reasoning_header = None;
+                self.reasoning_summary_parts.clear();
+                self.set_status_header(String::from("Working"));
+                let (accepted, _) = self.submit_user_message_with_history_and_shell_escape_policy(
+                    user_message,
+                    UserMessageHistoryRecord::UserMessageText,
+                    ShellEscapePolicy::Disallow,
+                    UserMessageSource::InlinePlan,
+                );
+                if !accepted {
+                    // Leave the recovered draft's bindings and attachments intact.
+                    return;
                 }
             }
             SlashCommand::Goal if !trimmed.is_empty() => {
@@ -965,10 +1292,6 @@ impl ChatWidget {
                 self.app_event_tx
                     .send(AppEvent::ResumeSessionByIdOrName(args));
             }
-            SlashCommand::SandboxReadRoot if !trimmed.is_empty() => {
-                self.app_event_tx
-                    .send(AppEvent::BeginWindowsSandboxGrantReadRoot { path: args });
-            }
             SlashCommand::Pets
                 if matches!(
                     args.trim().to_ascii_lowercase().as_str(),
@@ -980,7 +1303,7 @@ impl ChatWidget {
             SlashCommand::Pets if !trimmed.is_empty() => {
                 self.select_pet_by_id(args);
             }
-            _ => self.dispatch_command(cmd),
+            _ => self.dispatch_command_from_source(cmd, source),
         }
         if source == SlashCommandDispatchSource::Live && cmd != SlashCommand::Goal {
             self.bottom_pane.drain_pending_submission_state();
@@ -991,6 +1314,15 @@ impl ChatWidget {
         &mut self,
         queued_message: QueuedUserMessage,
     ) -> QueueDrain {
+        let source = if queued_message.action == QueuedInputAction::PersistentCommand {
+            if !self.persistent_mode_available() {
+                self.add_error_message("Persistent mode is no longer available.".into());
+                return QueueDrain::Continue;
+            }
+            SlashCommandDispatchSource::QueuedPersistent
+        } else {
+            SlashCommandDispatchSource::Queued
+        };
         let QueuedUserMessage {
             user_message,
             pending_pastes,
@@ -1026,9 +1358,12 @@ impl ChatWidget {
         }
 
         let service_tier_commands = self.current_model_service_tier_commands();
-        let Some(command) =
-            find_slash_command(name, self.builtin_command_flags(), &service_tier_commands)
-        else {
+        let mut flags = self.builtin_command_flags();
+        if source == SlashCommandDispatchSource::Queued {
+            // A catalog refresh must not turn a legacy command into a persistent alias.
+            flags.persistent_command_description = None;
+        }
+        let Some(command) = find_slash_command(name, flags, &service_tier_commands) else {
             self.add_info_message(
                 format!(
                     r#"Unrecognized command '/{name}'. Type "/" for a list of supported commands."#
@@ -1041,8 +1376,14 @@ impl ChatWidget {
         if rest.is_empty() {
             return match command {
                 SlashCommandItem::Builtin(cmd) => {
-                    self.dispatch_command(cmd);
-                    self.queued_command_drain_result(cmd)
+                    self.dispatch_command_from_source(cmd, source);
+                    match cmd {
+                        SlashCommand::Resume => QueueDrain::Stop, // The picker resumes the queue.
+                        SlashCommand::Plan if self.active_mode_kind() == ModeKind::Plan => {
+                            QueueDrain::Continue
+                        }
+                        _ => self.queued_command_drain_result(cmd),
+                    }
                 }
                 SlashCommandItem::ServiceTier(command) => {
                     self.handle_service_tier_command_dispatch(command);
@@ -1051,6 +1392,8 @@ impl ChatWidget {
             };
         }
 
+        // Literal prompts were separated at enqueue time. Keep queued goal
+        // objectives as commands even if the model catalog has since changed.
         if !command.supports_inline_args() {
             self.submit_user_message(UserMessage {
                 text,
@@ -1075,11 +1418,8 @@ impl ChatWidget {
         let trimmed_start = rest.trim_start();
         let leading_trimmed = rest.len().saturating_sub(trimmed_start.len());
         let trimmed_rest = trimmed_start.trim_end();
-        let args_elements = Self::slash_command_args_elements(
-            trimmed_rest,
-            rest_offset + leading_trimmed,
-            &text_elements,
-        );
+        let args_elements =
+            slash_args_elements(trimmed_rest, rest_offset + leading_trimmed, &text_elements);
         self.dispatch_prepared_command_with_args(
             cmd,
             PreparedSlashCommandArgs {
@@ -1095,11 +1435,16 @@ impl ChatWidget {
         self.queued_command_drain_result(cmd)
     }
 
-    fn builtin_command_flags(&self) -> BuiltinCommandFlags {
+    pub(super) fn builtin_command_flags(&self) -> BuiltinCommandFlags {
         #[cfg(target_os = "windows")]
         let allow_elevate_sandbox = {
-            let windows_sandbox_level = crate::windows_sandbox::level_from_config(&self.config);
+            let windows_sandbox_level = self.windows_sandbox_config.level();
             matches!(windows_sandbox_level, WindowsSandboxLevel::RestrictedToken)
+                && self.windows_sandbox_local_server
+                && self.windows_sandbox_host == crate::app::WindowsSandboxHost::Local
+                && self
+                    .windows_sandbox_config
+                    .allows(WindowsSandboxSetupMode::Elevated)
         };
         #[cfg(not(target_os = "windows"))]
         let allow_elevate_sandbox = false;
@@ -1108,30 +1453,55 @@ impl ChatWidget {
             collaboration_modes_enabled: self.collaboration_modes_enabled(),
             connectors_enabled: self.connectors_enabled(),
             plugins_command_enabled: self.config.features.enabled(Feature::Plugins),
-            token_activity_command_enabled: self.has_codex_backend_auth,
+            token_activity_command_enabled: self.usage_command_available(),
             goal_command_enabled: self.config.features.enabled(Feature::Goals),
-            service_tier_commands_enabled: self.fast_mode_enabled(),
-            personality_command_enabled: self.config.features.enabled(Feature::Personality),
+            persistent_command_description: self.persistent_command_description(),
+            pets_command_enabled: self.pets_enabled(),
+            dots_enabled: self.config.features.enabled(Feature::TuiDots),
+            service_tier_commands_enabled: !self.current_model_service_tier_commands().is_empty(),
+            daybreak_command_description: self.daybreak_command_description(),
+            voice_command_enabled: self.realtime_conversation_available_for_thread,
+            worktrees_enabled: self.local_worktree_operations,
             allow_elevate_sandbox,
             side_conversation_active: self.active_side_conversation,
         }
     }
 
     fn ensure_usage_command_available(&mut self) -> bool {
-        if self.has_codex_backend_auth {
+        if self.usage_command_available() {
             return true;
         }
-        self.add_error_message(USAGE_CHATGPT_LOGIN_REQUIRED.to_string());
+        let message = if crate::analytics::member_usage_hidden() {
+            "Usage analytics are unavailable."
+        } else if self.requires_openai_auth && self.quota_source() == Some(RateLimitSource::Account)
+        {
+            USAGE_CHATGPT_LOGIN_REQUIRED
+        } else {
+            "/usage is unavailable for this provider. Use /status to check usage."
+        };
+        self.add_error_message(message.to_string());
         false
     }
 
-    fn queued_command_drain_result(&self, cmd: SlashCommand) -> QueueDrain {
-        if self.is_user_turn_pending_or_running() || !self.bottom_pane.no_modal_or_popup_active() {
+    fn queued_command_drain_result(&mut self, cmd: SlashCommand) -> QueueDrain {
+        // A rejected /plan must keep the next prompt paused even after a picker closes.
+        if cmd == SlashCommand::Plan && !self.is_user_turn_pending_or_running() {
+            self.input_queue.recovered_queue |= self.input_queue.has_queued_follow_up_messages();
+        }
+        if cmd.switches_session() && self.has_queued_follow_up_messages() {
+            self.resume_queue_after_dispatch();
+        }
+        if self.is_user_turn_pending_or_running()
+            || (!self.bottom_pane.no_modal_or_popup_active()
+                && self.bottom_pane.active_view_id() != Some(crate::bottom_pane::STATUS_VIEW_ID))
+        {
             return QueueDrain::Stop;
         }
         match cmd {
             SlashCommand::Ide
             | SlashCommand::Status
+            | SlashCommand::Daemon
+            | SlashCommand::Rc
             | SlashCommand::Pwd
             | SlashCommand::Usage
             | SlashCommand::DebugConfig
@@ -1146,16 +1516,30 @@ impl ChatWidget {
             | SlashCommand::Copy
             | SlashCommand::Raw
             | SlashCommand::Vim
+            | SlashCommand::Daybreak
             | SlashCommand::Diff
             | SlashCommand::App
             | SlashCommand::Rename
+            | SlashCommand::Voice
             | SlashCommand::Recap
             | SlashCommand::TestApproval => QueueDrain::Continue,
             SlashCommand::Cd => match self.thread_id {
                 Some(thread_id) if self.can_change_working_directory(thread_id) => QueueDrain::Stop,
                 _ => QueueDrain::Continue,
             },
+            SlashCommand::Worktree => {
+                if self.managed_worktree_available() {
+                    QueueDrain::Stop
+                } else {
+                    QueueDrain::Continue
+                }
+            }
+            // Rejected mode commands won't open settings to restart the queue.
+            SlashCommand::Goal | SlashCommand::Persistent if self.active_side_conversation => {
+                QueueDrain::Continue
+            }
             SlashCommand::Feedback
+            | SlashCommand::Warnings
             | SlashCommand::Export
             | SlashCommand::New
             | SlashCommand::Archive
@@ -1167,17 +1551,18 @@ impl ChatWidget {
             | SlashCommand::Compact
             | SlashCommand::Review
             | SlashCommand::Model
-            | SlashCommand::Personality
+            | SlashCommand::Presets
             | SlashCommand::Plan
             | SlashCommand::Goal
+            | SlashCommand::Persistent
             | SlashCommand::Side
             | SlashCommand::Btw
             | SlashCommand::Keymap
+            | SlashCommand::Dot
             | SlashCommand::Agents
             | SlashCommand::MultiAgents
             | SlashCommand::Permissions
             | SlashCommand::ElevateSandbox
-            | SlashCommand::SandboxReadRoot
             | SlashCommand::Experimental
             | SlashCommand::AutoReview
             | SlashCommand::Memories
@@ -1190,34 +1575,11 @@ impl ChatWidget {
             | SlashCommand::Hooks
             | SlashCommand::Title
             | SlashCommand::Statusline
+            | SlashCommand::Config
             | SlashCommand::Theme
+            | SlashCommand::Tui
             | SlashCommand::Pets => QueueDrain::Stop,
         }
-    }
-
-    fn slash_command_args_elements(
-        rest: &str,
-        rest_offset: usize,
-        text_elements: &[TextElement],
-    ) -> Vec<TextElement> {
-        if rest.is_empty() || text_elements.is_empty() {
-            return Vec::new();
-        }
-        text_elements
-            .iter()
-            .filter_map(|elem| {
-                if elem.byte_range.end <= rest_offset {
-                    return None;
-                }
-                let start = elem.byte_range.start.saturating_sub(rest_offset);
-                let mut end = elem.byte_range.end.saturating_sub(rest_offset);
-                if start >= rest.len() {
-                    return None;
-                }
-                end = end.min(rest.len());
-                (start < end).then_some(elem.map_range(|_| ByteRange { start, end }))
-            })
-            .collect()
     }
 
     fn ensure_slash_command_allowed_in_side_conversation(&mut self, cmd: SlashCommand) -> bool {
@@ -1228,7 +1590,11 @@ impl ChatWidget {
             "'/{}' is unavailable in side conversations. {SIDE_SLASH_COMMAND_UNAVAILABLE_HINT}",
             cmd.command()
         ));
-        self.bottom_pane.drain_pending_submission_state();
+        if !cmd.requires_dispatch_validation()
+            && !matches!(cmd, SlashCommand::Persistent | SlashCommand::Goal)
+        {
+            self.bottom_pane.drain_pending_submission_state();
+        }
         false
     }
 

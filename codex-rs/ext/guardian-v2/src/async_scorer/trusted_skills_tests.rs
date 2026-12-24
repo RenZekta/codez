@@ -1,66 +1,63 @@
-use super::GuardianTrustedSkillsFragment;
 use super::MAX_TRUSTED_SKILL_PATHS_BYTES;
-use super::MAX_TRUSTED_SKILL_TOKENS;
 use super::MAX_TRUSTED_SKILLS;
-use super::TRUSTED_SKILLS_PREFIX;
 use super::TrustedSkillInvocations;
 use super::TrustedSkillRoots;
 use anyhow::Result;
-use codex_extension_api::ContextualUserFragment;
-use codex_protocol::protocol::TruncationPolicy;
+use codex_core::context::GuardianReviewEvidence;
+use codex_features::Feature;
+use codex_protocol::protocol::EventMsg;
 use core_test_support::responses;
 use core_test_support::skip_if_no_network;
 use core_test_support::test_codex::test_codex;
+use core_test_support::wait_for_event;
 use pretty_assertions::assert_eq;
+use std::sync::Arc;
+use tempfile::TempDir;
 
-fn rendered_paths(paths: Vec<String>) -> Vec<String> {
-    let rendered = GuardianTrustedSkillsFragment { paths }.render();
-    assert!(rendered.len() <= TruncationPolicy::Tokens(MAX_TRUSTED_SKILL_TOKENS).byte_budget());
-    serde_json::from_str(
-        rendered
-            .strip_prefix(TRUSTED_SKILLS_PREFIX)
-            .expect("trusted skill context should contain JSON evidence"),
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_skill_trust_requires_host_opt_in() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = responses::start_mock_server().await;
+    let home = Arc::new(TempDir::new()?);
+    let skill = home.path().join("skills/demo");
+    std::fs::create_dir_all(&skill)?;
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: demo\ndescription: Demo skill\n---\n\nInspect the project.",
+    )?;
+    let test = test_codex()
+        .with_home(home)
+        .with_config(|config| config.features.enable(Feature::GuardianV2).unwrap())
+        .build_with_auto_env(&server)
+        .await?;
+    let mock = responses::mount_sse_once(
+        &server,
+        responses::sse(vec![responses::ev_completed("done")]),
     )
-    .expect("trusted skill evidence should remain valid JSON")
-}
+    .await;
+    test.start_text_turn("Use $demo").await?;
+    let EventMsg::TurnComplete(completed) = wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await
+    else {
+        unreachable!();
+    };
+    assert_eq!(completed.error, None);
 
-#[test]
-fn renders_verified_skill_paths() {
+    let request = mock.single_request();
+    assert!(request.has_content_kinds(&["skills.selected_skill_instructions"]));
+    let evidence = test
+        .codex
+        .thread_extension_data()
+        .get::<GuardianReviewEvidence>()
+        .expect("Guardian review evidence");
     assert_eq!(
-        rendered_paths(vec!["/home/user/.codex/skills/demo/SKILL.md".to_owned()]),
-        vec!["/home/user/.codex/skills/demo/SKILL.md"],
+        evidence.trusted_skill_paths(&completed.turn_id),
+        Vec::<String>::new()
     );
-}
-
-#[test]
-fn bounds_escaped_skill_paths_without_corrupting_json_or_utf8() {
-    let paths = (0..MAX_TRUSTED_SKILLS)
-        .map(|index| {
-            format!(
-                "/home/user/.codex/skills/{index:03}/{}SKILL.md",
-                "\u{0001}é".repeat(80)
-            )
-        })
-        .collect::<Vec<_>>();
-    let retained = rendered_paths(paths.clone());
-
-    assert!(!retained.is_empty());
-    assert!(retained.len() < paths.len());
-    assert!(retained.iter().all(|path| paths.contains(path)));
-}
-
-#[test]
-fn preserves_multiple_invoked_skill_paths() {
-    assert_eq!(
-        rendered_paths(vec![
-            "/home/user/.codex/skills/first/SKILL.md".to_owned(),
-            "/home/user/.codex/skills/second/SKILL.md".to_owned(),
-        ]),
-        vec![
-            "/home/user/.codex/skills/first/SKILL.md",
-            "/home/user/.codex/skills/second/SKILL.md",
-        ],
-    );
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -15,7 +15,9 @@ use crate::protocol::item_builders::convert_patch_changes;
 use crate::protocol::item_builders::review_output_text;
 use codex_experimental_api_macros::ExperimentalApi;
 use codex_extension_items::ExtensionItem;
+pub use codex_extension_items::image_generation::GeneratedImageRef;
 pub use codex_extension_items::image_generation::ImageGenerationFailure;
+pub use codex_extension_items::image_generation::ImageGenerationInputImage;
 pub use codex_extension_items::image_generation::ImageGenerationItem;
 pub use codex_extension_items::sleep::SleepItem;
 pub use codex_extension_items::web_search::WebSearchAction;
@@ -24,13 +26,20 @@ use codex_protocol::approvals::ExecApprovalKind as CoreExecApprovalKind;
 use codex_protocol::approvals::GuardianAssessmentAction as CoreGuardianAssessmentAction;
 use codex_protocol::approvals::GuardianAssessmentDecisionSource as CoreGuardianAssessmentDecisionSource;
 use codex_protocol::approvals::GuardianCommandSource as CoreGuardianCommandSource;
-use codex_protocol::items::AgentMessageContent as CoreAgentMessageContent;
 pub use codex_protocol::items::AgentMessageDelivery;
+pub use codex_protocol::items::AgentMessageDisplay;
+use codex_protocol::items::AgentMessageModeration as CoreAgentMessageModeration;
+pub use codex_protocol::items::AsyncUserInputQuestion;
 use codex_protocol::items::CollabAgentTool as CoreCollabAgentTool;
 use codex_protocol::items::CollabAgentToolCallStatus as CoreCollabAgentToolCallStatus;
 use codex_protocol::items::CommandExecutionStatus as CoreCommandExecutionStatus;
 use codex_protocol::items::DynamicToolCallStatus as CoreDynamicToolCallStatus;
+pub use codex_protocol::items::FunctionCallOutputKind;
+pub use codex_protocol::items::McpAppDisplayMode;
+pub use codex_protocol::items::McpAppUi;
 use codex_protocol::items::McpToolCallStatus as CoreMcpToolCallStatus;
+pub use codex_protocol::items::MessageFileEnvironment;
+pub use codex_protocol::items::PromptWellbeingResult;
 use codex_protocol::items::TurnItem as CoreTurnItem;
 use codex_protocol::memory_citation::MemoryCitation as CoreMemoryCitation;
 use codex_protocol::memory_citation::MemoryCitationEntry as CoreMemoryCitationEntry;
@@ -48,7 +57,10 @@ use codex_protocol::protocol::PatchApplyStatus as CorePatchApplyStatus;
 use codex_protocol::protocol::ReviewDecision as CoreReviewDecision;
 use codex_protocol::protocol::SubAgentActivityKind as CoreSubAgentActivityKind;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use codex_utils_path_uri::EnvironmentPathUri;
 use codex_utils_path_uri::LegacyAppPathString;
+use codex_utils_path_uri::PathConvention;
+use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -56,6 +68,7 @@ use serde_with::serde_as;
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -147,6 +160,26 @@ pub enum CommandAction {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
+#[serde(from = "CoreAgentMessageModeration")]
+pub struct AgentMessageModeration {
+    pub prompt_wellbeing_results: Option<Vec<PromptWellbeingResult>>,
+    pub moderated: bool,
+    pub display: Option<AgentMessageDisplay>,
+}
+
+impl From<CoreAgentMessageModeration> for AgentMessageModeration {
+    fn from(value: CoreAgentMessageModeration) -> Self {
+        Self {
+            prompt_wellbeing_results: value.prompt_wellbeing_results,
+            moderated: value.moderated,
+            display: value.display,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
 pub struct MemoryCitation {
     pub entries: Vec<MemoryCitationEntry>,
     pub thread_ids: Vec<String>,
@@ -226,11 +259,107 @@ impl CommandAction {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct IntelligentUi {}
+
+/// Encoded changes to an assistant message, sent alongside the plain text delta.
+#[serde_with::skip_serializing_none]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/", optional_fields)]
+pub struct AgentMessageDeltaExtension {
+    // Public builds omit all encoded fields and skip delta_encoded on the wire.
+}
+
+/// A thread item and its recorded lifecycle times. The payload stays flat on the wire.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "ThreadItem")]
+#[ts(export_to = "v2/", concrete(Payload = ThreadItemPayload))]
+pub struct ThreadItem<Payload = ThreadItemPayload> {
+    #[serde(flatten)]
+    pub payload: Payload,
+    /// Unix timestamp in milliseconds when the item started, if recorded.
+    #[serde(default)]
+    #[ts(type = "number | null", optional)]
+    pub started_at_ms: Option<i64>,
+    /// Unix timestamp in milliseconds when the item completed, if recorded.
+    #[serde(default)]
+    #[ts(type = "number | null", optional)]
+    pub completed_at_ms: Option<i64>,
+}
+
+impl ThreadItem {
+    /// Prepares the payload for clients without changing recorded timestamps.
+    pub fn new(
+        mut payload: ThreadItemPayload,
+        started_at_ms: Option<i64>,
+        completed_at_ms: Option<i64>,
+    ) -> Self {
+        // Older readers require a native savedPath. Keep a foreign name for
+        // display only when the file URI doesn't already identify it.
+        if let ThreadItemPayload::ImageGeneration(image) = &mut payload {
+            let foreign = image.saved_path.take_if(|path| {
+                !path.as_path().is_absolute()
+                    || path.infer_absolute_path_convention() != Some(PathConvention::native())
+            });
+            if let (Some(path), None) = (foreign, &image.saved_path_uri) {
+                image.saved_path_display = Some(path.into_string().into_boxed_str());
+            }
+        }
+        Self {
+            payload,
+            started_at_ms,
+            completed_at_ms,
+        }
+    }
+
+    /// Creates an item with no recorded start or completion time.
+    pub fn untimed(payload: ThreadItemPayload) -> Self {
+        Self::new(
+            payload, /*started_at_ms*/ None, /*completed_at_ms*/ None,
+        )
+    }
+
+    fn completed(
+        payload: ThreadItemPayload,
+        started_at_ms: Option<i64>,
+        completed_at_ms: i64,
+    ) -> Self {
+        // Older rollout events default a missing completion time to zero.
+        Self::new(
+            payload,
+            started_at_ms,
+            (completed_at_ms != 0).then_some(completed_at_ms),
+        )
+    }
+
+    pub fn id(&self) -> &str {
+        self.payload.id()
+    }
+}
+
+impl From<&codex_protocol::protocol::ItemCompletedEvent> for ThreadItem {
+    fn from(event: &codex_protocol::protocol::ItemCompletedEvent) -> Self {
+        ThreadItem::completed(
+            ThreadItemPayload::from(event.item.clone()),
+            event.started_at_ms,
+            event.completed_at_ms,
+        )
+    }
+}
+
+impl std::borrow::Borrow<ThreadItemPayload> for ThreadItem {
+    fn borrow(&self) -> &ThreadItemPayload {
+        &self.payload
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "camelCase")]
 #[ts(tag = "type")]
 #[ts(export_to = "v2/")]
-pub enum ThreadItem {
+pub enum ThreadItemPayload {
     #[serde(rename_all = "camelCase")]
     #[ts(rename_all = "camelCase")]
     UserMessage {
@@ -247,6 +376,8 @@ pub enum ThreadItem {
     #[serde(rename_all = "camelCase")]
     #[ts(rename_all = "camelCase")]
     AgentMessage {
+        #[serde(default)]
+        moderation: Option<AgentMessageModeration>,
         id: String,
         text: String,
         #[serde(default)]
@@ -255,6 +386,13 @@ pub enum ThreadItem {
         memory_citation: Option<MemoryCitation>,
         #[serde(default)]
         delivery: Option<AgentMessageDelivery>,
+        #[serde(default)]
+        questions: Option<Vec<AsyncUserInputQuestion>>,
+        /// File location captured with this message. Older history may lack this information.
+        #[serde(default)]
+        file_environment: Option<MessageFileEnvironment>,
+        #[serde(skip)]
+        intelligent_ui: Option<IntelligentUi>,
     },
     #[serde(rename_all = "camelCase")]
     #[ts(rename_all = "camelCase")]
@@ -262,6 +400,13 @@ pub enum ThreadItem {
         id: String,
         name: String,
         namespace: Option<String>,
+        /// Sender-provided classification. Absent or null for unclassified outputs.
+        #[ts(optional = nullable)]
+        kind: Option<FunctionCallOutputKind>,
+        /// A delivery to an active turn can be a prompt, but cannot open its summary.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<_>", optional)]
+        is_steer: bool,
         output: FunctionCallOutputBody,
     },
     #[serde(rename_all = "camelCase")]
@@ -284,6 +429,18 @@ pub enum ThreadItem {
     #[serde(rename_all = "camelCase")]
     #[ts(rename_all = "camelCase")]
     CommandExecution {
+        #[serde(skip)]
+        #[schemars(skip)]
+        #[ts(skip)]
+        sandbox_type: Option<codex_protocol::sandbox::SandboxType>,
+        #[serde(skip)]
+        #[schemars(skip)]
+        #[ts(skip)]
+        executor_environment_id: Option<String>,
+        #[serde(skip)]
+        #[schemars(skip)]
+        #[ts(skip)]
+        model_context: Option<codex_protocol::items::ModelInvocationContext>,
         id: String,
         /// Trusted first-party plugin id when this command resolves to one plugin script.
         #[serde(default)]
@@ -324,14 +481,18 @@ pub enum ThreadItem {
     McpToolCall {
         id: String,
         server: String,
+        /// Registration scope, not necessarily the server's execution environment.
+        environment_id: Option<String>,
         tool: String,
         status: McpToolCallStatus,
         arguments: JsonValue,
         app_context: Option<McpToolCallAppContext>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
-        /// Deprecated: use `appContext.resourceUri` instead.
+        /// Legacy compatibility field; prefer `mcpAppUi.resourceUri` when available.
         mcp_app_resource_uri: Option<String>,
+        /// Presentation captured from the invoked descriptor; absent in older history.
+        mcp_app_ui: Option<McpAppUi>,
         plugin_id: Option<String>,
         read_only_hint: Option<bool>,
         result: Option<Box<McpToolCallResult>>,
@@ -380,6 +541,10 @@ pub enum ThreadItem {
     #[serde(rename_all = "camelCase")]
     #[ts(rename_all = "camelCase")]
     SubAgentActivity {
+        /// Resolved model at sub-agent creation; absent from older records and other activities.
+        model: Option<String>,
+        /// Resolved reasoning effort at sub-agent creation, when known.
+        reasoning_effort: Option<ReasoningEffort>,
         id: String,
         kind: SubAgentActivityKind,
         agent_thread_id: String,
@@ -391,6 +556,8 @@ pub enum ThreadItem {
     ImageView {
         id: String,
         path: LegacyAppPathString,
+        #[ts(optional, as = "Option<Option<EnvironmentPathUri>>")]
+        path_uri: Option<EnvironmentPathUri>,
     },
     Sleep(SleepItem),
     ImageGeneration(ImageGenerationItem),
@@ -432,28 +599,33 @@ pub struct HookPromptFragment {
     pub hook_run_id: String,
 }
 
-impl ThreadItem {
+impl ThreadItemPayload {
+    pub(crate) fn image_view(id: String, path: &PathUri, environment_id: Option<String>) -> Self {
+        let (path, path_uri) = LegacyAppPathString::with_file_reference(path, environment_id);
+        Self::ImageView { id, path, path_uri }
+    }
+
     pub fn id(&self) -> &str {
         match self {
-            ThreadItem::UserMessage { id, .. }
-            | ThreadItem::HookPrompt { id, .. }
-            | ThreadItem::AgentMessage { id, .. }
-            | ThreadItem::FunctionCallOutput { id, .. }
-            | ThreadItem::Plan { id, .. }
-            | ThreadItem::Reasoning { id, .. }
-            | ThreadItem::CommandExecution { id, .. }
-            | ThreadItem::FileChange { id, .. }
-            | ThreadItem::McpToolCall { id, .. }
-            | ThreadItem::DynamicToolCall { id, .. }
-            | ThreadItem::CollabAgentToolCall { id, .. }
-            | ThreadItem::SubAgentActivity { id, .. }
-            | ThreadItem::ImageView { id, .. }
-            | ThreadItem::EnteredReviewMode { id, .. }
-            | ThreadItem::ExitedReviewMode { id, .. }
-            | ThreadItem::ContextCompaction { id, .. } => id,
-            ThreadItem::WebSearch(item) => &item.id,
-            ThreadItem::Sleep(item) => &item.id,
-            ThreadItem::ImageGeneration(item) => &item.id,
+            Self::UserMessage { id, .. }
+            | Self::HookPrompt { id, .. }
+            | Self::AgentMessage { id, .. }
+            | Self::FunctionCallOutput { id, .. }
+            | Self::Plan { id, .. }
+            | Self::Reasoning { id, .. }
+            | Self::CommandExecution { id, .. }
+            | Self::FileChange { id, .. }
+            | Self::McpToolCall { id, .. }
+            | Self::DynamicToolCall { id, .. }
+            | Self::CollabAgentToolCall { id, .. }
+            | Self::SubAgentActivity { id, .. }
+            | Self::ImageView { id, .. }
+            | Self::EnteredReviewMode { id, .. }
+            | Self::ExitedReviewMode { id, .. }
+            | Self::ContextCompaction { id, .. } => id,
+            Self::WebSearch(item) => &item.id,
+            Self::Sleep(item) => &item.id,
+            Self::ImageGeneration(item) => &item.id,
         }
     }
 }
@@ -576,7 +748,7 @@ impl From<GuardianCommandSource> for CoreGuardianCommandSource {
 pub struct GuardianCommandReviewAction {
     pub source: GuardianCommandSource,
     pub command: String,
-    pub cwd: AbsolutePathBuf,
+    pub cwd: LegacyAppPathString,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
@@ -593,8 +765,8 @@ pub struct GuardianExecveReviewAction {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct GuardianApplyPatchReviewAction {
-    pub cwd: AbsolutePathBuf,
-    pub files: Vec<AbsolutePathBuf>,
+    pub cwd: LegacyAppPathString,
+    pub files: Vec<LegacyAppPathString>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
@@ -636,7 +808,7 @@ pub enum GuardianApprovalReviewAction {
     Command {
         source: GuardianCommandSource,
         command: String,
-        cwd: AbsolutePathBuf,
+        cwd: LegacyAppPathString,
     },
     #[serde(rename_all = "camelCase")]
     #[ts(rename_all = "camelCase")]
@@ -658,8 +830,8 @@ pub enum GuardianApprovalReviewAction {
     #[serde(rename_all = "camelCase")]
     #[ts(rename_all = "camelCase")]
     ApplyPatch {
-        cwd: AbsolutePathBuf,
-        files: Vec<AbsolutePathBuf>,
+        cwd: LegacyAppPathString,
+        files: Vec<LegacyAppPathString>,
     },
     #[serde(rename_all = "camelCase")]
     #[ts(rename_all = "camelCase")]
@@ -851,15 +1023,15 @@ pub(crate) fn web_search_action_from_core(
     }
 }
 
-impl From<CoreTurnItem> for ThreadItem {
+impl From<CoreTurnItem> for ThreadItemPayload {
     fn from(value: CoreTurnItem) -> Self {
         match value {
-            CoreTurnItem::UserMessage(user) => ThreadItem::UserMessage {
+            CoreTurnItem::UserMessage(user) => Self::UserMessage {
                 id: user.id,
                 client_id: user.client_id,
                 content: user.content.into_iter().map(UserInput::from).collect(),
             },
-            CoreTurnItem::HookPrompt(hook_prompt) => ThreadItem::HookPrompt {
+            CoreTurnItem::HookPrompt(hook_prompt) => Self::HookPrompt {
                 id: hook_prompt.id,
                 fragments: hook_prompt
                     .fragments
@@ -868,32 +1040,34 @@ impl From<CoreTurnItem> for ThreadItem {
                     .collect(),
             },
             CoreTurnItem::AgentMessage(agent) => {
-                let text = agent
-                    .content
-                    .into_iter()
-                    .map(|entry| match entry {
-                        CoreAgentMessageContent::Text { text } => text,
-                    })
-                    .collect::<String>();
-                ThreadItem::AgentMessage {
+                // Only the rollout keeps the raw source. Live completion, the turn
+                // summary and SQLite all get the same display-ready message.
+                let (text, intelligent_ui) = (agent.source_text(), None);
+                Self::AgentMessage {
+                    moderation: agent.moderation.map(Into::into),
                     id: agent.id,
                     text,
                     phase: agent.phase,
                     memory_citation: agent.memory_citation.map(Into::into),
                     delivery: agent.delivery,
+                    questions: agent.questions,
+                    file_environment: agent.file_environment,
+                    intelligent_ui,
                 }
             }
-            CoreTurnItem::FunctionCallOutput(output) => ThreadItem::FunctionCallOutput {
+            CoreTurnItem::FunctionCallOutput(output) => Self::FunctionCallOutput {
                 id: output.id,
                 name: output.name,
                 namespace: output.namespace,
+                kind: output.kind,
+                is_steer: output.is_steer,
                 output: output.output,
             },
-            CoreTurnItem::Plan(plan) => ThreadItem::Plan {
+            CoreTurnItem::Plan(plan) => Self::Plan {
                 id: plan.id,
                 text: plan.text,
             },
-            CoreTurnItem::Reasoning(reasoning) => ThreadItem::Reasoning {
+            CoreTurnItem::Reasoning(reasoning) => Self::Reasoning {
                 id: reasoning.id,
                 summary: reasoning.summary_text,
                 content: reasoning.raw_content,
@@ -904,8 +1078,11 @@ impl From<CoreTurnItem> for ThreadItem {
                     &command.parsed_cmd,
                     &command.cwd,
                 );
-                ThreadItem::CommandExecution {
+                Self::CommandExecution {
                     id: command.id,
+                    model_context: command.model_context,
+                    sandbox_type: command.sandbox_type,
+                    executor_environment_id: command.executor_environment_id,
                     plugin_id: command.plugin_id,
                     script_path: command.script_path,
                     command: presentation.command,
@@ -923,24 +1100,21 @@ impl From<CoreTurnItem> for ThreadItem {
                         .and_then(|duration| i64::try_from(duration.as_millis()).ok()),
                 }
             }
-            CoreTurnItem::DynamicToolCall(call) => ThreadItem::DynamicToolCall {
+            CoreTurnItem::DynamicToolCall(call) => Self::DynamicToolCall {
                 id: call.id,
                 namespace: call.namespace,
                 tool: call.tool,
                 arguments: call.arguments,
                 status: call.status.into(),
-                content_items: call.content_items.map(|items| {
-                    items
-                        .into_iter()
-                        .map(DynamicToolCallOutputContentItem::from)
-                        .collect()
-                }),
+                content_items: call
+                    .content_items
+                    .map(|items| items.into_iter().map(Into::into).collect()),
                 success: call.success,
                 duration_ms: call
                     .duration
                     .and_then(|duration| i64::try_from(duration.as_millis()).ok()),
             },
-            CoreTurnItem::CollabAgentToolCall(call) => ThreadItem::CollabAgentToolCall {
+            CoreTurnItem::CollabAgentToolCall(call) => Self::CollabAgentToolCall {
                 id: call.id,
                 tool: call.tool.into(),
                 status: call.status.into(),
@@ -959,50 +1133,59 @@ impl From<CoreTurnItem> for ThreadItem {
                     .map(|(thread_id, status)| (thread_id.to_string(), status.into()))
                     .collect(),
             },
-            CoreTurnItem::SubAgentActivity(activity) => ThreadItem::SubAgentActivity {
+            CoreTurnItem::SubAgentActivity(activity) => Self::SubAgentActivity {
+                model: activity.model,
+                reasoning_effort: activity.reasoning_effort,
                 id: activity.id,
                 kind: activity.kind.into(),
                 agent_thread_id: activity.agent_thread_id.to_string(),
                 agent_path: String::from(activity.agent_path),
             },
-            CoreTurnItem::WebSearch(search) => ThreadItem::WebSearch(WebSearchItem {
+            CoreTurnItem::WebSearch(search) => Self::WebSearch(WebSearchItem {
                 id: search.id,
                 query: search.query,
                 action: Some(web_search_action_from_core(search.action)),
                 results: search.results,
             }),
-            CoreTurnItem::ImageView(image) => ThreadItem::ImageView {
-                id: image.id,
-                path: image.path.into(),
-            },
-            CoreTurnItem::Extension(extension) => match extension {
-                ExtensionItem::ImageGeneration(item) => ThreadItem::ImageGeneration(item),
-                ExtensionItem::Sleep(item) => ThreadItem::Sleep(item),
-                ExtensionItem::WebSearch(item) => ThreadItem::WebSearch(item),
-            },
-            CoreTurnItem::ImageGeneration(image) => {
-                ThreadItem::ImageGeneration(ImageGenerationItem {
-                    id: image.id,
-                    status: image.status,
-                    revised_prompt: image.revised_prompt,
-                    result: image.result,
-                    transparent_background: None,
-                    failure: None,
-                    saved_path: image.saved_path,
-                    imagegen_request_id: None,
-                })
+            CoreTurnItem::ImageView(image) => {
+                Self::image_view(image.id, &image.path, image.environment_id)
             }
-            CoreTurnItem::EnteredReviewMode(review) => ThreadItem::EnteredReviewMode {
+            CoreTurnItem::Extension(extension) => match extension {
+                ExtensionItem::ImageGeneration(item) => Self::ImageGeneration(item),
+                ExtensionItem::Sleep(item) => Self::Sleep(item),
+                ExtensionItem::WebSearch(item) => Self::WebSearch(item),
+            },
+            CoreTurnItem::ImageGeneration(image) => Self::ImageGeneration(ImageGenerationItem {
+                id: image.id,
+                status: image.status,
+                revised_prompt: image.revised_prompt,
+                image: GeneratedImageRef::Inline {
+                    result: image.result,
+                },
+                transparent_background: None,
+                failure: None,
+                saved_path: image.saved_path.map(Into::into),
+                saved_path_display: None,
+                saved_path_uri: None,
+                input_images: Vec::new(),
+                imagegen_request_id: None,
+                generation_id: None,
+                image_metadata: Default::default(),
+            }),
+            CoreTurnItem::EnteredReviewMode(review) => Self::EnteredReviewMode {
                 id: review.id,
                 review: review.user_facing_hint,
             },
-            CoreTurnItem::ExitedReviewMode(review) => ThreadItem::ExitedReviewMode {
+            CoreTurnItem::ExitedReviewMode(review) => Self::ExitedReviewMode {
                 id: review.id,
                 review: review_output_text(review.review_output.as_ref()),
             },
-            CoreTurnItem::FileChange(file_change) => ThreadItem::FileChange {
+            CoreTurnItem::FileChange(file_change) => Self::FileChange {
                 id: file_change.id,
-                changes: convert_patch_changes(&file_change.changes),
+                changes: convert_patch_changes(
+                    &file_change.changes,
+                    file_change.environment_cwd.as_ref(),
+                ),
                 status: file_change
                     .status
                     .as_ref()
@@ -1014,9 +1197,10 @@ impl From<CoreTurnItem> for ThreadItem {
                     .duration
                     .and_then(|duration| i64::try_from(duration.as_millis()).ok());
 
-                ThreadItem::McpToolCall {
+                Self::McpToolCall {
                     id: mcp.id,
                     server: mcp.server,
+                    environment_id: mcp.environment_id,
                     tool: mcp.tool,
                     status: McpToolCallStatus::from(mcp.status),
                     arguments: mcp.arguments,
@@ -1028,6 +1212,7 @@ impl From<CoreTurnItem> for ThreadItem {
                         action_name: mcp.action_name,
                     }),
                     mcp_app_resource_uri: mcp.mcp_app_resource_uri,
+                    mcp_app_ui: mcp.mcp_app_ui,
                     plugin_id: mcp.plugin_id,
                     read_only_hint: mcp.read_only_hint,
                     result: mcp.result.map(McpToolCallResult::from).map(Box::new),
@@ -1036,7 +1221,7 @@ impl From<CoreTurnItem> for ThreadItem {
                 }
             }
             CoreTurnItem::ContextCompaction(compaction) => {
-                ThreadItem::ContextCompaction { id: compaction.id }
+                Self::ContextCompaction { id: compaction.id }
             }
         }
     }
@@ -1119,6 +1304,9 @@ pub enum CollabAgentTool {
 #[ts(export_to = "v2/")]
 pub struct FileUpdateChange {
     pub path: String,
+    /// Older servers omit this field.
+    #[ts(optional, as = "Option<Option<EnvironmentPathUri>>")]
+    pub path_uri: Option<EnvironmentPathUri>,
     pub kind: PatchChangeKind,
     pub diff: String,
 }
@@ -1130,7 +1318,16 @@ pub struct FileUpdateChange {
 pub enum PatchChangeKind {
     Add,
     Delete,
-    Update { move_path: Option<PathBuf> },
+    Update {
+        move_path: Option<PathBuf>,
+        #[serde(rename = "movePathUri")]
+        #[ts(
+            rename = "movePathUri",
+            optional,
+            as = "Option<Option<EnvironmentPathUri>>"
+        )]
+        move_path_uri: Option<EnvironmentPathUri>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -1322,6 +1519,21 @@ pub struct ItemStartedNotification {
     #[ts(type = "number")]
     pub started_at_ms: i64,
 }
+impl ItemStartedNotification {
+    pub fn new(
+        thread_id: String,
+        turn_id: String,
+        payload: ThreadItemPayload,
+        started_at_ms: i64,
+    ) -> Self {
+        Self {
+            thread_id,
+            turn_id,
+            started_at_ms,
+            item: ThreadItem::new(payload, Some(started_at_ms), /*completed_at_ms*/ None),
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -1396,9 +1608,32 @@ pub struct ItemCompletedNotification {
     pub item: ThreadItem,
     pub thread_id: String,
     pub turn_id: String,
+    /// Native content tokens for the completed assistant message, including a sampled footer.
+    /// Null when unavailable. Completion telemetry is not part of the stored thread item.
+    #[serde(default)]
+    #[ts(optional)]
+    #[ts(type = "number | null")]
+    pub content_token_count: Option<u64>,
     /// Unix timestamp (in milliseconds) when this item lifecycle completed.
     #[ts(type = "number")]
     pub completed_at_ms: i64,
+}
+impl ItemCompletedNotification {
+    pub fn new(
+        thread_id: String,
+        turn_id: String,
+        payload: ThreadItemPayload,
+        started_at_ms: Option<i64>,
+        completed_at_ms: i64,
+    ) -> Self {
+        Self {
+            thread_id,
+            turn_id,
+            content_token_count: None,
+            completed_at_ms,
+            item: ThreadItem::completed(payload, started_at_ms, completed_at_ms),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -1411,6 +1646,7 @@ pub struct RawResponseItemCompletedNotification {
 }
 
 // Item-specific progress notifications
+#[serde_with::skip_serializing_none]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -1419,6 +1655,8 @@ pub struct AgentMessageDeltaNotification {
     pub turn_id: String,
     pub item_id: String,
     pub delta: String,
+    #[serde(skip)]
+    pub delta_encoded: Option<AgentMessageDeltaExtension>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -1519,6 +1757,10 @@ v2_enum_from_core! {
     pub enum CommandExecutionApprovalKind from CoreExecApprovalKind {
         #[default]
         Command,
+        /// A managed checkpoint requiring a fresh human decision. Only `accept`, `decline`, and
+        /// `cancel` are valid. Requires the `requiredHumanApproval` initialize capability.
+        /// This prompt does not itself start a command execution item.
+        HumanCommand,
         WriteStdin,
     }
 }
@@ -1538,7 +1780,8 @@ pub struct CommandExecutionRequestApprovalParams {
     pub started_at_ms: i64,
     /// Unique identifier for this specific approval callback.
     ///
-    /// For regular shell/unified_exec approvals, this is null.
+    /// A regular initial command approval uses null. A sandbox retry keeps
+    /// the same `itemId` and gets its own opaque `approvalId`.
     ///
     /// For zsh-exec-bridge subcommand approvals, multiple callbacks can belong to
     /// one parent `itemId`, so `approvalId` is a distinct opaque callback id
@@ -1634,7 +1877,18 @@ pub struct FileChangeRequestApprovalResponse {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
+pub enum DynamicToolResultFormat {
+    StructuredContent,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
 pub struct DynamicToolCallParams {
+    /// Optional response format supported by the runtime serving this call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub supported_result_format: Option<DynamicToolResultFormat>,
     pub thread_id: String,
     pub turn_id: String,
     pub call_id: String,
@@ -1646,6 +1900,8 @@ pub struct DynamicToolCallParams {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
+// The RPC union occupies DynamicToolCallResponse in the bundled schema.
+#[schemars(rename = "DynamicToolCallContentItems")]
 pub struct DynamicToolCallResponse {
     pub content_items: Vec<DynamicToolCallOutputContentItem>,
     pub success: bool,
@@ -1659,7 +1915,7 @@ pub enum DynamicToolCallOutputContentItem {
     #[serde(rename_all = "camelCase")]
     InputText { text: String },
     #[serde(rename_all = "camelCase")]
-    InputImage { image_url: String },
+    InputImage { image_url: Arc<str> },
     #[serde(rename_all = "camelCase")]
     InputAudio { audio_url: String },
 }
@@ -1696,6 +1952,102 @@ impl From<DynamicToolCallOutputContentItem>
             }
         }
     }
+}
+
+/// A dynamic tool reply carrying content items, structured JSON, or an error message.
+#[derive(Serialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(untagged)]
+#[ts(export_to = "v2/")]
+pub enum DynamicToolCallResult {
+    ContentItems(DynamicToolCallResponse),
+    StructuredContent {
+        #[serde(rename = "structuredContent")]
+        structured_content: JsonValue,
+        success: bool,
+    },
+    Error {
+        #[serde(rename = "errorMessage")]
+        error_message: String,
+        #[schemars(schema_with = "dynamic_tool_error_success_schema")]
+        #[ts(type = "false")]
+        success: bool,
+    },
+}
+
+impl From<DynamicToolCallResult> for codex_protocol::dynamic_tools::DynamicToolCallResult {
+    fn from(result: DynamicToolCallResult) -> Self {
+        match result {
+            DynamicToolCallResult::ContentItems(response) => {
+                Self::ContentItems(codex_protocol::dynamic_tools::DynamicToolResponse {
+                    content_items: response.content_items.into_iter().map(Into::into).collect(),
+                    success: response.success,
+                })
+            }
+            DynamicToolCallResult::StructuredContent {
+                structured_content,
+                success,
+            } => Self::StructuredContent {
+                structured_content,
+                success,
+            },
+            DynamicToolCallResult::Error { error_message, .. } => Self::Error { error_message },
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DynamicToolCallResult {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Ignore client extensions, but count each result field even when its value is null.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Reply {
+            success: bool,
+            #[serde(default, with = "serde_with::rust::unwrap_or_skip")]
+            content_items: Option<Vec<DynamicToolCallOutputContentItem>>,
+            #[serde(default, with = "serde_with::rust::unwrap_or_skip")]
+            structured_content: Option<JsonValue>,
+            #[serde(default, with = "serde_with::rust::unwrap_or_skip")]
+            error_message: Option<String>,
+        }
+        let Reply {
+            success,
+            content_items,
+            structured_content,
+            error_message,
+        } = Reply::deserialize(deserializer)?;
+        match (content_items, structured_content, error_message) {
+            (Some(content_items), None, None) => Ok(Self::ContentItems(DynamicToolCallResponse {
+                content_items,
+                success,
+            })),
+            (None, Some(structured_content), None) => Ok(Self::StructuredContent {
+                structured_content,
+                success,
+            }),
+            (None, None, Some(error_message)) if !success => Ok(Self::Error {
+                error_message,
+                success,
+            }),
+            (None, None, Some(_)) => Err(serde::de::Error::custom(
+                "a dynamic tool error requires success: false",
+            )),
+            _ => Err(serde::de::Error::custom(
+                "expected exactly one of contentItems, structuredContent or errorMessage",
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+fn dynamic_tool_error_success_schema(
+    _: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    schemars::schema::SchemaObject {
+        instance_type: Some(schemars::schema::InstanceType::Boolean.into()),
+        const_value: Some(JsonValue::Bool(false)),
+        ..Default::default()
+    }
+    .into()
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]

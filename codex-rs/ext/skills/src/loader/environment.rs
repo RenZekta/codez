@@ -1,31 +1,25 @@
 use std::collections::HashMap;
-use std::io;
 
 use codex_exec_server::CapabilityRootDiscovery;
-use codex_exec_server::ExecutorFileSystem;
-use codex_exec_server::GetMetadataOptions;
-use codex_exec_server::ReadFileOptions;
+use codex_exec_server::EnvironmentAccess;
 use codex_protocol::protocol::Product;
 use codex_skills::EnvironmentSkillMetadata;
 use codex_skills::ParsedSkillFrontmatter;
 use codex_skills::SkillDependencies;
 use codex_skills::SkillPolicy;
 use codex_skills::parse_skill_frontmatter_metadata;
+use codex_skills::parse_skill_metadata;
 use codex_utils_path_uri::PathUri;
-use codex_utils_plugins::SkillDiscoveryMode;
 use futures::StreamExt;
 
 use super::MAX_QUALIFIED_NAME_LEN;
-use super::discovery::DirectorySymlinkPolicy;
 use super::discovery::DiscoveredSkill;
-use super::discovery::HiddenDirectoryPolicy;
 use super::discovery::MAX_CONCURRENT_SKILL_LOADS;
-use super::discovery::SkillDiscoveryOptions;
+use super::discovery::SkillDiscoveryLayout;
 use super::discovery::SkillMetadataDiscovery;
 use super::discovery::discover_skills;
-use super::metadata::SkillMetadataFile;
-use super::metadata::resolve_dependencies;
-use super::metadata::resolve_policy;
+use super::discovery::read_discovery_file;
+use super::metadata::load_skill_metadata;
 use super::metadata::sanitize_single_line;
 use super::metadata::validate_len;
 use super::namespace::SkillNamespaceResolver;
@@ -48,27 +42,27 @@ pub struct EnvironmentSkillSnapshot {
 
 #[derive(Debug, Default)]
 pub struct EnvironmentSkillSnapshotOutcome {
+    pub plugin_description: Option<std::sync::Arc<str>>,
     pub skills: Vec<EnvironmentSkillSnapshot>,
     pub warnings: Vec<String>,
 }
 
 impl ParsedEnvironmentSkill {
     async fn load(
-        file_system: &dyn ExecutorFileSystem,
+        file_system: &dyn EnvironmentAccess,
         skill: &DiscoveredSkill,
     ) -> Result<Self, String> {
         let (contents, discovered_metadata) = match &skill.metadata {
-            SkillMetadataDiscovery::Present(metadata_path) => {
+            SkillMetadataDiscovery::Present(_) => {
                 let (contents, metadata) = tokio::join!(
                     read_skill_contents(file_system, &skill.path),
-                    read_skill_metadata(file_system, metadata_path),
+                    load_skill_metadata(file_system, &skill.metadata),
                 );
-                (contents?, metadata)
+                (contents?, Some(metadata?))
             }
-            SkillMetadataDiscovery::Absent | SkillMetadataDiscovery::Probe(_) => (
-                read_skill_contents(file_system, &skill.path).await?,
-                (None, None),
-            ),
+            SkillMetadataDiscovery::Absent | SkillMetadataDiscovery::Probe(_) => {
+                (read_skill_contents(file_system, &skill.path).await?, None)
+            }
         };
         let ParsedSkillFrontmatter {
             name: base_name,
@@ -76,13 +70,10 @@ impl ParsedEnvironmentSkill {
             short_description,
         } = parse_skill_frontmatter_metadata(&contents, || default_skill_name(&skill.path))
             .map_err(|err| err.to_string())?;
-        let (dependencies, policy) = match &skill.metadata {
-            SkillMetadataDiscovery::Present(_) | SkillMetadataDiscovery::Absent => {
-                discovered_metadata
-            }
-            SkillMetadataDiscovery::Probe(metadata_path) => {
-                probe_skill_metadata(file_system, metadata_path).await
-            }
+        // Defer probes until we know the skill frontmatter is valid.
+        let metadata = match discovered_metadata {
+            Some(metadata) => metadata,
+            None => load_skill_metadata(file_system, &skill.metadata).await?,
         };
 
         Ok(Self {
@@ -90,8 +81,8 @@ impl ParsedEnvironmentSkill {
             base_name,
             description,
             short_description,
-            dependencies,
-            policy,
+            dependencies: metadata.dependencies,
+            policy: metadata.policy,
         })
     }
 }
@@ -110,23 +101,14 @@ pub struct EnvironmentSkillLoadOutcome {
     fields(skill_count = tracing::field::Empty)
 )]
 pub async fn load_environment_skills_from_root(
-    file_system: &dyn ExecutorFileSystem,
+    file_system: &dyn EnvironmentAccess,
     root: &PathUri,
     restriction_product: Option<Product>,
 ) -> EnvironmentSkillLoadOutcome {
     let mut outcome = EnvironmentSkillLoadOutcome::default();
     // Preserve environment discovery behavior by following directory aliases and including
     // hidden directories exposed by the executor.
-    let discovery = discover_skills(
-        file_system,
-        root,
-        SkillDiscoveryOptions {
-            directory_symlinks: DirectorySymlinkPolicy::Follow,
-            hidden_directories: HiddenDirectoryPolicy::Include,
-            mode: SkillDiscoveryMode::Recursive,
-        },
-    )
-    .await;
+    let discovery = discover_skills(file_system, root, SkillDiscoveryLayout::Environment).await;
     tracing::Span::current().record("skill_count", discovery.skills.len());
     outcome.warnings.extend(discovery.warnings);
     if discovery.skills.is_empty() {
@@ -166,7 +148,7 @@ pub async fn load_environment_skills_from_root(
         let result = result.and_then(|skill| {
             let name = namespace_resolver
                 .for_skill(root, &skill.path_to_skills_md)
-                .qualify(&skill.base_name);
+                .qualify(&skill.base_name)?;
             validate_len(&name, MAX_QUALIFIED_NAME_LEN, "qualified name")
                 .map_err(|err| err.to_string())?;
 
@@ -199,10 +181,19 @@ pub async fn load_environment_skills_from_root(
     outcome
 }
 
+#[derive(serde::Deserialize)]
+struct DiscoveryManifest {
+    #[serde(default)]
+    name: String,
+    // A malformed description must not change namespace resolution.
+    description: Option<serde_json::Value>,
+}
+
 /// Parses an executor-produced manifest bundle without issuing additional filesystem requests.
 pub fn load_environment_skills_from_discovery(
     discovery: &CapabilityRootDiscovery,
     restriction_product: Option<Product>,
+    include_plugin_descriptions: bool,
 ) -> EnvironmentSkillSnapshotOutcome {
     let mut outcome = EnvironmentSkillSnapshotOutcome {
         warnings: discovery.warnings.clone(),
@@ -214,15 +205,18 @@ pub fn load_environment_skills_from_discovery(
     }
 
     let mut plugin_namespaces = HashMap::new();
+    let mut selected = discovery
+        .plugin
+        .as_ref()
+        .filter(|_| include_plugin_descriptions)
+        .map(|plugin| &plugin.manifest);
     for (plugin_root, name) in discovery.namespace_manifests.iter().filter_map(|manifest| {
-        #[derive(serde::Deserialize)]
-        struct ManifestName {
-            #[serde(default)]
-            name: String,
-        }
-
         let plugin_root = manifest.path.parent()?.parent()?;
-        let parsed = serde_json::from_str::<ManifestName>(&manifest.contents).ok()?;
+        let parsed = serde_json::from_str::<DiscoveryManifest>(&manifest.contents).ok()?;
+        if selected == Some(manifest) {
+            selected = None;
+            outcome.plugin_description = parsed.description();
+        }
         let name = if parsed.name.trim().is_empty() {
             plugin_root.basename()?
         } else {
@@ -268,7 +262,7 @@ pub fn load_environment_skills_from_discovery(
             .metadata
             .as_ref()
             .and_then(|metadata| {
-                serde_yaml::from_str::<SkillMetadataFile>(&metadata.contents)
+                parse_skill_metadata(&metadata.contents)
                     .map_err(|error| {
                         tracing::warn!(
                             path = %metadata.path,
@@ -277,12 +271,7 @@ pub fn load_environment_skills_from_discovery(
                     })
                     .ok()
             })
-            .map(|metadata| {
-                (
-                    resolve_dependencies(metadata.dependencies),
-                    resolve_policy(metadata.policy),
-                )
-            })
+            .map(|metadata| (metadata.dependencies, metadata.policy))
             .unwrap_or((None, None));
         let metadata = EnvironmentSkillMetadata {
             path_to_skills_md: skill.instructions.path.clone(),
@@ -299,6 +288,12 @@ pub fn load_environment_skills_from_discovery(
             });
         }
     }
+    // Some V1 executors supply the plugin only as a selected root.
+    if let Some(manifest) = selected
+        && !outcome.skills.is_empty()
+    {
+        outcome.plugin_description = manifest_description(&manifest.contents);
+    }
     outcome.skills.sort_by(|left, right| {
         left.metadata.name.cmp(&right.metadata.name).then_with(|| {
             left.metadata
@@ -308,6 +303,18 @@ pub fn load_environment_skills_from_discovery(
         })
     });
     outcome
+}
+
+pub(crate) fn manifest_description(contents: &str) -> Option<std::sync::Arc<str>> {
+    serde_json::from_str::<DiscoveryManifest>(contents)
+        .ok()?
+        .description()
+}
+
+impl DiscoveryManifest {
+    fn description(&self) -> Option<std::sync::Arc<str>> {
+        self.description.as_ref()?.as_str().map(Into::into)
+    }
 }
 
 fn nearest_plugin_namespace<'a>(
@@ -324,72 +331,12 @@ fn nearest_plugin_namespace<'a>(
     None
 }
 async fn read_skill_contents(
-    file_system: &dyn ExecutorFileSystem,
+    file_system: &dyn EnvironmentAccess,
     skill_path: &PathUri,
 ) -> Result<String, String> {
-    file_system
-        .read_file_text(
-            skill_path,
-            ReadFileOptions::default(),
-            /*sandbox*/ None,
-        )
+    read_discovery_file(file_system, skill_path)
         .await
         .map_err(|err| format!("failed to read file: {err}"))
-}
-
-async fn probe_skill_metadata(
-    file_system: &dyn ExecutorFileSystem,
-    metadata_path: &PathUri,
-) -> (Option<SkillDependencies>, Option<SkillPolicy>) {
-    match file_system
-        .get_metadata(
-            metadata_path,
-            GetMetadataOptions::default(),
-            /*sandbox*/ None,
-        )
-        .await
-    {
-        Ok(metadata) if metadata.is_file => {}
-        Ok(_) => return (None, None),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return (None, None),
-        Err(error) => {
-            tracing::warn!("ignoring {metadata_path}: failed to stat metadata: {error}");
-            return (None, None);
-        }
-    }
-    read_skill_metadata(file_system, metadata_path).await
-}
-
-async fn read_skill_metadata(
-    file_system: &dyn ExecutorFileSystem,
-    metadata_path: &PathUri,
-) -> (Option<SkillDependencies>, Option<SkillPolicy>) {
-    let contents = match file_system
-        .read_file_text(
-            metadata_path,
-            ReadFileOptions::default(),
-            /*sandbox*/ None,
-        )
-        .await
-    {
-        Ok(contents) => contents,
-        Err(error) => {
-            tracing::warn!("ignoring {metadata_path}: failed to read metadata: {error}");
-            return (None, None);
-        }
-    };
-    let parsed: SkillMetadataFile = match serde_yaml::from_str(&contents) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            tracing::warn!("ignoring {metadata_path}: invalid metadata: {error}");
-            return (None, None);
-        }
-    };
-
-    (
-        resolve_dependencies(parsed.dependencies),
-        resolve_policy(parsed.policy),
-    )
 }
 
 fn default_skill_name(path: &PathUri) -> String {

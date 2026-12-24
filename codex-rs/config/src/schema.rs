@@ -77,11 +77,28 @@ pub fn features_schema(schema_gen: &mut SchemaGenerator) -> Schema {
             );
             continue;
         }
+        if matches!(
+            feature.id,
+            codex_features::Feature::GuardianThreadContext
+                | codex_features::Feature::GuardianV3Shadow
+        ) {
+            // These settings already belong to their respective Guardian feature tables.
+            continue;
+        }
         if feature.id == codex_features::Feature::GuardianV2 {
             validation.properties.insert(
                 feature.key.to_string(),
                 schema_gen.subschema_for::<codex_features::FeatureToml<
                     codex_features::GuardianV2ConfigToml,
+                >>(),
+            );
+            continue;
+        }
+        if feature.id == codex_features::Feature::GuardianV3 {
+            validation.properties.insert(
+                feature.key.to_string(),
+                schema_gen.subschema_for::<codex_features::FeatureToml<
+                    codex_features::GuardianV3ConfigToml,
                 >>(),
             );
             continue;
@@ -95,11 +112,29 @@ pub fn features_schema(schema_gen: &mut SchemaGenerator) -> Schema {
             );
             continue;
         }
+        if feature.id == codex_features::Feature::AsyncCompaction {
+            validation.properties.insert(
+                feature.key.to_string(),
+                schema_gen.subschema_for::<codex_features::FeatureToml<
+                    codex_features::AsyncCompactionConfigToml,
+                >>(),
+            );
+            continue;
+        }
         if feature.id == codex_features::Feature::TokenBudget {
             validation.properties.insert(
                 feature.key.to_string(),
                 schema_gen.subschema_for::<codex_features::FeatureToml<
                     codex_features::TokenBudgetConfigToml,
+                >>(),
+            );
+            continue;
+        }
+        if feature.id == codex_features::Feature::ContextManagement {
+            validation.properties.insert(
+                feature.key.to_string(),
+                schema_gen.subschema_for::<codex_features::FeatureToml<
+                    codex_features::ContextManagementConfigToml,
                 >>(),
             );
             continue;
@@ -127,6 +162,24 @@ pub fn features_schema(schema_gen: &mut SchemaGenerator) -> Schema {
                 feature.key.to_string(),
                 schema_gen.subschema_for::<codex_features::FeatureToml<
                     codex_features::SleepToolConfigToml,
+                >>(),
+            );
+            continue;
+        }
+        if feature.id == codex_features::Feature::SendMessageToUserAsync {
+            validation.properties.insert(
+                feature.key.to_string(),
+                schema_gen.subschema_for::<codex_features::FeatureToml<
+                    codex_features::SendMessageToUserAsyncConfigToml,
+                >>(),
+            );
+            continue;
+        }
+        if feature.id == codex_features::Feature::RuntimeAgentInstances {
+            validation.properties.insert(
+                feature.key.to_string(),
+                schema_gen.subschema_for::<codex_features::FeatureToml<
+                    codex_features::RuntimeAgentInstancesConfigToml,
                 >>(),
             );
             continue;

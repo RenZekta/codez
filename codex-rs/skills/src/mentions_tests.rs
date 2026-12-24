@@ -24,6 +24,18 @@ fn handles_plain_and_linked_mentions() {
 }
 
 #[test]
+fn question_quotes_are_literal_and_do_not_join_mentions_across_answers() {
+    let text = "$before\n\n> Re: Try $tool or [@app](plugin://id)?\n>\n> Next $hidden?\n\n[$first]\n\n> Re: $second?\n\n(app://not-a-link) $after";
+    assert_mentions(text, &["before", "first", "after"], &[]);
+    assert!(extract_tool_mentions_with_sigil(text, '@').is_empty());
+    assert_mentions(
+        "> normal $quote\n\nUse [$other] (skill://path)",
+        &["quote", "other"],
+        &["skill://path"],
+    );
+}
+
+#[test]
 fn skips_common_env_vars() {
     assert_mentions("use $PATH and $alpha", &["alpha"], &[]);
     assert_mentions("use [$HOME](/tmp/skill)", &[], &[]);
@@ -77,4 +89,29 @@ fn requires_exact_name_boundaries() {
 fn handles_many_sigils_without_looping() {
     let prefix = "$".repeat(256);
     assert_mentions(&format!("{prefix} not-a-mention"), &[], &[]);
+}
+
+#[test]
+fn plugin_config_names_ignore_mention_query_parameters() {
+    let paths = [
+        "plugin://sample@test",
+        "plugin://sample@test?app=com.example.editor",
+        "plugin://sample@test?browserFamily=chrome",
+    ];
+
+    assert_eq!(
+        paths.map(plugin_config_name_from_path),
+        [Some("sample@test"); 3],
+    );
+}
+
+#[test]
+fn plugin_config_names_require_a_plugin_identity() {
+    let paths = [
+        "plugin://",
+        "plugin://?app=com.example.editor",
+        "app://sample@test?app=com.example.editor",
+    ];
+
+    assert_eq!(paths.map(plugin_config_name_from_path), [None; 3]);
 }

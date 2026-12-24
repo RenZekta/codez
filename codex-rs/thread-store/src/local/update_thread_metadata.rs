@@ -5,11 +5,14 @@ use chrono::Utc;
 use codex_protocol::SanitizedGitUrl;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::GitInfo;
+use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadMemoryMode;
+use codex_rollout::RolloutConfig;
 use codex_rollout::RolloutItem;
-use codex_rollout::append_rollout_item_to_path;
+use codex_rollout::RolloutRecorder;
+use codex_rollout::RolloutRecorderParams;
 use codex_rollout::append_thread_name;
 use codex_rollout::read_session_meta_line;
 use codex_state::ThreadMetadataBuilder;
@@ -70,10 +73,12 @@ pub(super) async fn update_thread_metadata(
     let requires_rollout_compat =
         staged_requires_rollout_compat || requires_rollout_compatibility_update(&patch);
     let has_explicit_metadata = patch.name.is_some() || requires_rollout_compat;
-    let history_mode = if has_explicit_metadata {
+    // Retain failed observed writes when indexing is available, while preserving callers
+    // that intentionally run without a state runtime.
+    let history_mode = if has_explicit_metadata || store.state_db.is_some() {
         match live_writer::live_writer_parts(store, thread_id).await {
             Ok((_recorder, _rollout_id, history_mode)) => Some(history_mode),
-            Err(ThreadStoreError::ThreadNotFound { .. }) => Some(
+            Err(ThreadStoreError::ThreadNotFound { .. }) if has_explicit_metadata => Some(
                 read_thread::read_thread(
                     store,
                     ReadThreadParams {
@@ -85,12 +90,40 @@ pub(super) async fn update_thread_metadata(
                 .await?
                 .history_mode,
             ),
+            Err(ThreadStoreError::ThreadNotFound { .. }) => None,
             Err(err) => return Err(err),
         }
     } else {
         None
     };
     let paginated = matches!(history_mode, Some(ThreadHistoryMode::Paginated));
+    if paginated
+        && patch.name.is_some()
+        && live_writer::rollout_path(store, thread_id).await.is_ok()
+    {
+        // Naming saves a new thread even before its first turn. Persist its live recorder before
+        // updating SQLite so the named thread can be resumed immediately or after a restart.
+        live_writer::persist_thread(store, thread_id).await?;
+    }
+    let needs_rollout_compat = requires_rollout_compat || patch.name.is_some();
+    // Reject competing writers before committing any part of a legacy rollout patch to SQLite.
+    let writer_lock = if !paginated
+        && needs_rollout_compat
+        && (patch.memory_mode.is_some() || patch.git_info.is_some())
+    {
+        let live = store
+            .live_recorders
+            .lock()
+            .await
+            .get(&thread_id)
+            .map(|entry| entry.writer_lock.clone());
+        Some(match live {
+            Some(guard) => guard,
+            None => store.acquire_writer_lock(thread_id)?,
+        })
+    } else {
+        None
+    };
     let require_sqlite_write =
         pending_patch.is_some() || sqlite_write_failure_should_block(&patch) || paginated;
     let mut updated = apply_metadata_update(
@@ -142,7 +175,6 @@ pub(super) async fn update_thread_metadata(
         }
         return Ok(updated);
     }
-    let needs_rollout_compat = requires_rollout_compat || patch.name.is_some();
     if !needs_rollout_compat {
         if pending_patch.is_some() {
             remove_pending_thread_metadata(store, thread_id, &mut pending_metadata).await;
@@ -163,8 +195,21 @@ pub(super) async fn update_thread_metadata(
     })?;
     let name = patch.name;
     let git_info = patch.git_info;
-    if let Some(memory_mode) = patch.memory_mode {
-        apply_thread_memory_mode(resolved_rollout.path.as_path(), thread_id, memory_mode).await?;
+    if let Some(memory_mode) = patch.memory_mode
+        && let Some(writer_lock) = writer_lock.as_ref()
+    {
+        update_rollout_metadata(
+            store,
+            thread_id,
+            &resolved_rollout.path,
+            writer_lock,
+            |meta| {
+                // Replay retains prior git metadata when this marker omits it.
+                meta.git = None;
+                meta.meta.memory_mode = Some(memory_mode_as_str(memory_mode).to_string());
+            },
+        )
+        .await?;
         refresh_resolved_rollout_path(&mut resolved_rollout).await;
     }
 
@@ -232,14 +277,22 @@ pub(super) async fn update_thread_metadata(
         }
         None => None,
     };
-    if let Some(((sha, branch, origin_url), memory_mode)) = resolved_git_info.as_ref() {
-        apply_thread_git_info_to_rollout(
-            resolved_rollout.path.as_path(),
+    if let Some(((sha, branch, origin_url), memory_mode)) = resolved_git_info.as_ref()
+        && let Some(writer_lock) = writer_lock.as_ref()
+    {
+        update_rollout_metadata(
+            store,
             thread_id,
-            sha,
-            branch,
-            origin_url,
-            memory_mode.as_deref(),
+            &resolved_rollout.path,
+            writer_lock,
+            |meta| {
+                meta.git = Some(GitInfo {
+                    commit_hash: sha.as_deref().map(codex_git_utils::GitSha::new),
+                    branch: branch.clone(),
+                    repository_url: origin_url.clone(),
+                });
+                meta.meta.memory_mode = memory_mode.clone();
+            },
         )
         .await?;
         refresh_resolved_rollout_path(&mut resolved_rollout).await;
@@ -311,13 +364,44 @@ async fn apply_metadata_update(
     let sqlite_write_result: ThreadStoreResult<()> = if let Some(state_db) = state_db.as_ref() {
         let patch = patch.clone();
         async {
-            let existing =
+            let read_existing = || async {
                 state_db
                     .get_thread(thread_id)
                     .await
                     .map_err(|err| ThreadStoreError::Internal {
                         message: format!("failed to read thread metadata for {thread_id}: {err}"),
-                    })?;
+                    })
+            };
+            let mut existing = read_existing().await?;
+            // Timestamp and token observations need only the activity columns on an indexed
+            // thread. Keep the full write for path repairs, history promotion, and preview backfill.
+            if let Some(updated_at) = patch.updated_at
+                && patch.is_empty_except_updated_at_and_token_usage()
+                && let Some(metadata) = existing.as_ref()
+                && rollout_path.as_ref().is_none_or(|path| path == &metadata.rollout_path)
+            {
+                let updated = match patch.token_usage.as_ref() {
+                    None => state_db.touch_thread_updated_at(thread_id, updated_at).await,
+                    Some(usage)
+                        if history_mode.is_none_or(|mode| mode == metadata.history_mode)
+                            && (metadata.preview.is_some() || metadata.first_user_message.is_none()) =>
+                    {
+                        state_db.update_thread_token_usage(metadata, updated_at, usage.total_tokens).await
+                    }
+                    Some(_) => Ok(false),
+                }
+                .map_err(|err| ThreadStoreError::Internal {
+                    message: format!("failed to update thread activity for {thread_id}: {err}"),
+                })?;
+                if updated {
+                    return Ok(());
+                }
+                if patch.token_usage.is_some() {
+                    // A source change or deletion can race the first read. Repair from the
+                    // current row so an older snapshot cannot supply the wrong spawn parent.
+                    existing = read_existing().await?;
+                }
+            }
             let project_id = if existing.is_none()
                 && let Some(Some(project_id)) = patch.project_id.as_ref()
                 && state_db
@@ -406,6 +490,9 @@ async fn apply_metadata_update(
             if let Some(source) = patch.source {
                 metadata.source = enum_to_string(&source);
             }
+            metadata.originator = metadata.originator.or(patch.originator);
+            metadata.creator_user_id = metadata.creator_user_id.or(patch.creator_user_id);
+            metadata.creator_account_id = metadata.creator_account_id.or(patch.creator_account_id);
             if let Some(thread_source) = patch.thread_source {
                 metadata.thread_source = thread_source;
             }
@@ -450,13 +537,20 @@ async fn apply_metadata_update(
             if let Some(project_id) = project_id.as_ref() {
                 metadata.project_id = project_id.clone();
             }
-            let upsert_result = state_db.upsert_thread(&metadata).await;
+            if let Some(daybreak_enabled) = patch.daybreak_enabled {
+                metadata.daybreak_enabled = Some(daybreak_enabled);
+            }
+            let memory_mode = patch.memory_mode.map(memory_mode_as_str);
+            let recency_at = existing.as_ref().and(advance_recency_at);
+            let upsert_result = state_db
+                .upsert_thread_with_observed_metadata(&metadata, memory_mode, recency_at)
+                .await;
             if existing.is_none()
                 && metadata.project_id.is_some()
                 && matches!(&upsert_result, Err(err) if err.to_string().contains("FOREIGN KEY constraint failed"))
             {
                 metadata.project_id = None;
-                state_db.upsert_thread(&metadata).await.map_err(|err| {
+                state_db.upsert_thread_with_observed_metadata(&metadata, memory_mode, recency_at).await.map_err(|err| {
                     ThreadStoreError::Internal {
                         message: format!("failed to update thread metadata for {thread_id}: {err}"),
                     }
@@ -519,25 +613,21 @@ async fn apply_metadata_update(
                     });
                 }
             }
-            if existing.is_some()
-                && let Some(recency_at) = advance_recency_at
-            {
-                state_db
-                    .touch_thread_recency_at(thread_id, recency_at)
+            if let Some(daybreak_enabled) = patch.daybreak_enabled
+                && !state_db
+                    .set_thread_daybreak_enabled(thread_id, daybreak_enabled)
                     .await
                     .map_err(|err| ThreadStoreError::Internal {
                         message: format!(
-                            "failed to advance thread recency_at for {thread_id}: {err}"
+                            "failed to update Daybreak preference for {thread_id}: {err}"
                         ),
-                    })?;
-            }
-            if let Some(memory_mode) = patch.memory_mode {
-                state_db
-                    .set_thread_memory_mode(thread_id, memory_mode_as_str(memory_mode))
-                    .await
-                    .map_err(|err| ThreadStoreError::Internal {
-                        message: format!("failed to update memory mode for {thread_id}: {err}"),
-                    })?;
+                    })?
+            {
+                return Err(ThreadStoreError::Internal {
+                    message: format!(
+                        "thread metadata unavailable before Daybreak update: {thread_id}"
+                    ),
+                });
             }
             Ok(())
         }
@@ -581,32 +671,44 @@ async fn metadata_for_missing_sqlite_row(
         .created_at
         .or(patch.updated_at)
         .unwrap_or_else(Utc::now);
-    let mut builder = ThreadMetadataBuilder::new(
+    let builder = ThreadMetadataBuilder::new(
         thread_id,
         rollout_path.to_path_buf(),
         created_at,
         patch.source.clone().unwrap_or(SessionSource::Unknown),
-    );
-    builder.model_provider = patch.model_provider.clone();
-    builder.history_mode = canonical_history_mode(store, thread_id, rollout_path).await?;
-    builder.thread_source = patch.thread_source.clone().flatten();
-    builder.agent_nickname = patch.agent_nickname.clone().flatten();
-    builder.agent_role = patch.agent_role.clone().flatten();
-    builder.agent_path = patch.agent_path.clone().flatten();
-    builder.cwd = patch.cwd.clone().map(normalize_cwd).unwrap_or_default();
-    builder.cli_version = patch.cli_version.clone();
+    )
+    .with_model_provider(patch.model_provider.clone());
+    let (history_mode, attached_thread_parent_id) =
+        canonical_history_mode_and_attachment(store, thread_id, rollout_path).await?;
+    let builder = builder
+        .with_history_mode(history_mode)
+        .with_thread_source(patch.thread_source.clone().flatten())
+        .with_agent_nickname(patch.agent_nickname.clone().flatten())
+        .with_agent_role(patch.agent_role.clone().flatten())
+        .with_agent_path(patch.agent_path.clone().flatten())
+        .with_cwd(patch.cwd.clone().map(normalize_cwd).unwrap_or_default())
+        .with_cli_version(patch.cli_version.clone().unwrap_or_default());
     let mut metadata = builder.build(store.config.default_model_provider_id.as_str());
+    metadata.attached_thread_parent_id = attached_thread_parent_id;
     if rollout_path_archived {
         metadata.archived_at = Some(metadata.updated_at);
     }
     Ok(metadata)
 }
 
-async fn canonical_history_mode(
+async fn canonical_history_mode_and_attachment(
     store: &LocalThreadStore,
     thread_id: ThreadId,
     rollout_path: &Path,
-) -> ThreadStoreResult<ThreadHistoryMode> {
+) -> ThreadStoreResult<(ThreadHistoryMode, Option<ThreadId>)> {
+    if let Some((path, meta)) = live_writer::unpersisted_session_meta(store, thread_id).await
+        && path == rollout_path
+    {
+        return Ok((
+            meta.history_mode,
+            meta.forked_from_id.filter(|_| meta.attached_thread),
+        ));
+    }
     let session_meta = match read_session_meta_line(rollout_path).await {
         Ok(session_meta) => session_meta,
         Err(err) => {
@@ -622,7 +724,7 @@ async fn canonical_history_mode(
             {
                 // The live writer retains the canonical mode selected before its deferred
                 // SessionMeta reaches JSONL.
-                return Ok(history_mode);
+                return Ok((history_mode, None));
             }
             return Err(ThreadStoreError::Internal {
                 message: format!(
@@ -639,7 +741,13 @@ async fn canonical_history_mode(
             ),
         });
     }
-    Ok(session_meta.meta.history_mode)
+    Ok((
+        session_meta.meta.history_mode,
+        session_meta
+            .meta
+            .forked_from_id
+            .filter(|_| session_meta.meta.attached_thread),
+    ))
 }
 
 fn requires_rollout_compatibility_update(patch: &ThreadMetadataPatch) -> bool {
@@ -654,9 +762,11 @@ fn sqlite_write_failure_should_block(patch: &ThreadMetadataPatch) -> bool {
     // transcript-derived metadata, thread names, and memory-mode indexing were log-only. Keep that
     // failure isolation so a corrupted optional state DB does not make JSONL transcript durability
     // look broken. Explicit git-only updates still require SQLite because partial git patches need
-    // the existing SQLite value to preserve unspecified fields. Project updates always require
-    // SQLite because assignment only exists in the state database.
-    patch.project_id.is_some() || (patch.git_info.is_some() && !has_observed_metadata_facts(patch))
+    // the existing SQLite value to preserve unspecified fields. Project and Daybreak updates
+    // require SQLite because those preferences only exist in the state database.
+    patch.project_id.is_some()
+        || patch.daybreak_enabled.is_some()
+        || (patch.git_info.is_some() && !has_observed_metadata_facts(patch))
 }
 
 fn sqlite_write_error_is_best_effort(err: &ThreadStoreError) -> bool {
@@ -672,6 +782,9 @@ fn has_observed_metadata_facts(patch: &ThreadMetadataPatch) -> bool {
         || patch.reasoning_effort.is_some()
         || patch.created_at.is_some()
         || patch.source.is_some()
+        || patch.originator.is_some()
+        || patch.creator_user_id.is_some()
+        || patch.creator_account_id.is_some()
         || patch.thread_source.is_some()
         || patch.agent_nickname.is_some()
         || patch.agent_role.is_some()
@@ -774,71 +887,63 @@ fn resolve_git_info_patch(
     (sha, branch, origin_url)
 }
 
-async fn apply_thread_git_info_to_rollout(
-    rollout_path: &Path,
+// Both metadata patches use the same owned recorder; temporary writers also survive cancellation.
+async fn update_rollout_metadata(
+    store: &LocalThreadStore,
     thread_id: ThreadId,
-    sha: &Option<String>,
-    branch: &Option<String>,
-    origin_url: &Option<SanitizedGitUrl>,
-    memory_mode: Option<&str>,
+    path: &Path,
+    writer_lock: &super::WriterLockGuard,
+    patch: impl FnOnce(&mut SessionMetaLine),
 ) -> ThreadStoreResult<()> {
-    let mut session_meta =
-        read_session_meta_line(rollout_path)
-            .await
-            .map_err(|err| ThreadStoreError::Internal {
-                message: format!("failed to set thread git metadata: {err}"),
-            })?;
-    if session_meta.meta.id != thread_id {
+    // Keep shutdown from closing the selected recorder before its metadata append is flushed.
+    let _live_writer_guard = store.live_writer_locks.lock(thread_id).await;
+    let io_error = |err| ThreadStoreError::Internal {
+        message: format!("failed to update rollout metadata: {err}"),
+    };
+    let recorder = store
+        .live_recorders
+        .lock()
+        .await
+        .get(&thread_id)
+        .map(|entry| entry.recorder.clone());
+    let mut metadata = codex_rollout::read_session_meta_line(path)
+        .await
+        .map_err(io_error)?;
+    if metadata.meta.id != thread_id {
         return Err(ThreadStoreError::Internal {
             message: format!(
-                "failed to set thread git metadata: rollout session metadata id mismatch: expected {thread_id}, found {}",
-                session_meta.meta.id
+                "rollout session metadata id mismatch: expected {thread_id}, found {}",
+                metadata.meta.id
             ),
         });
     }
-
-    session_meta.git = Some(GitInfo {
-        commit_hash: sha.as_deref().map(codex_git_utils::GitSha::new),
-        branch: branch.clone(),
-        repository_url: origin_url.clone(),
-    });
-    session_meta.meta.memory_mode = memory_mode.map(str::to_string);
-    append_rollout_item_to_path(rollout_path, &RolloutItem::SessionMeta(session_meta))
+    let temporary = recorder.is_none();
+    let recorder = match recorder {
+        Some(recorder) => recorder,
+        None => RolloutRecorder::new_with_writer_lock(
+            &RolloutConfig {
+                codex_home: store.config.codex_home.clone(),
+                sqlite: store.config.sqlite.clone(),
+                cwd: metadata.meta.cwd.clone(),
+                model_provider_id: store.config.default_model_provider_id.clone(),
+                generate_memories: metadata.meta.memory_mode.as_deref() != Some("disabled"),
+            },
+            RolloutRecorderParams::resume(path.to_path_buf()),
+            writer_lock.clone(),
+        )
         .await
-        .map_err(|err| ThreadStoreError::Internal {
-            message: format!("failed to set thread git metadata: {err}"),
-        })
-}
-
-async fn apply_thread_memory_mode(
-    rollout_path: &Path,
-    thread_id: ThreadId,
-    memory_mode: ThreadMemoryMode,
-) -> ThreadStoreResult<()> {
-    let mut session_meta =
-        read_session_meta_line(rollout_path)
-            .await
-            .map_err(|err| ThreadStoreError::Internal {
-                message: format!("failed to set thread memory mode: {err}"),
-            })?;
-    if session_meta.meta.id != thread_id {
-        return Err(ThreadStoreError::Internal {
-            message: format!(
-                "failed to set thread memory mode: rollout session metadata id mismatch: expected {thread_id}, found {}",
-                session_meta.meta.id
-            ),
-        });
+        .map_err(io_error)?,
+    };
+    patch(&mut metadata);
+    recorder
+        .record_canonical_items(&[RolloutItem::SessionMeta(Box::new(metadata))])
+        .await
+        .map_err(io_error)?;
+    recorder.flush().await.map_err(io_error)?;
+    if temporary {
+        recorder.shutdown().await.map_err(io_error)?;
     }
-
-    // Memory-mode updates should not modify git metadata. The rollout replay
-    // code will preserve the latest prior git marker when this field is absent.
-    session_meta.git = None;
-    session_meta.meta.memory_mode = Some(memory_mode_as_str(memory_mode).to_string());
-    append_rollout_item_to_path(rollout_path, &RolloutItem::SessionMeta(session_meta))
-        .await
-        .map_err(|err| ThreadStoreError::Internal {
-            message: format!("failed to set thread memory mode: {err}"),
-        })
+    Ok(())
 }
 
 fn memory_mode_as_str(mode: ThreadMemoryMode) -> &'static str {
@@ -857,7 +962,9 @@ mod tests {
     use codex_protocol::models::PermissionProfile;
     use codex_protocol::openai_models::ReasoningEffort;
     use codex_protocol::protocol::ThreadHistoryMode;
+    use codex_rollout::RolloutImageMode;
     use codex_utils_absolute_path::test_support::PathExt;
+    use futures::FutureExt;
     use pretty_assertions::assert_eq;
     use serde_json::Value;
     use serde_json::json;
@@ -978,6 +1085,7 @@ mod tests {
         assert_eq!(pinned_metadata.source, "cli");
         let pinned_page = store
             .list_threads(ListThreadsParams {
+                included_thread_ids: None,
                 page_size: 10,
                 cursor: None,
                 sort_key: ThreadSortKey::RecencyAt,
@@ -1200,6 +1308,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn metadata_patch_completes_before_concurrent_shutdown()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = TempDir::new()?;
+        let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
+        let uuid = Uuid::new_v4();
+        let thread_id = ThreadId::from_string(&uuid.to_string())?;
+        let path = write_session_file(home.path(), "2025-01-03T12-00-00", uuid)?;
+        store
+            .resume_thread(ResumeThreadParams {
+                history_revision: None,
+                thread_id,
+                rollout_path: Some(path.clone()),
+                history: None,
+                include_archived: true,
+                metadata: test_thread_metadata(),
+            })
+            .await?;
+        let writer_lock = store.live_recorders.lock().await[&thread_id]
+            .writer_lock
+            .clone();
+        let (mut expected, _, _) = RolloutRecorder::load_rollout_items(&path).await?;
+        let mut metadata = read_session_meta_line(&path).await?;
+        metadata.meta.memory_mode = Some("disabled".into());
+        expected.push(RolloutItem::SessionMeta(Box::new(metadata)));
+
+        let mut shutdown = Box::pin(store.shutdown_thread(thread_id));
+        update_rollout_metadata(&store, thread_id, &path, &writer_lock, |meta| {
+            meta.meta.memory_mode = Some("disabled".into());
+            // Poll shutdown in the read/append gap; the writer mutex must keep it pending.
+            assert!(
+                tokio::task::unconstrained(shutdown.as_mut())
+                    .now_or_never()
+                    .is_none()
+            );
+        })
+        .await?;
+        shutdown.await?;
+
+        let (actual, _, _) = RolloutRecorder::load_rollout_items(&path).await?;
+        assert_eq!(json!(actual), json!(expected));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn update_thread_metadata_updates_paginated_git_info_in_sqlite_only() {
         let home = TempDir::new().expect("temp dir");
         let config = test_config(home.path());
@@ -1385,6 +1537,7 @@ mod tests {
 
         store
             .resume_thread(ResumeThreadParams {
+                history_revision: None,
                 thread_id,
                 rollout_path: Some(path.clone()),
                 history: None,
@@ -2152,6 +2305,7 @@ mod tests {
         assert_eq!(metadata.cwd, normalized_cwd);
         let page = store
             .list_threads(ListThreadsParams {
+                included_thread_ids: None,
                 page_size: 10,
                 cursor: None,
                 sort_key: ThreadSortKey::UpdatedAt,
@@ -2272,6 +2426,7 @@ mod tests {
         .await;
         store
             .resume_thread(ResumeThreadParams {
+                history_revision: None,
                 thread_id,
                 rollout_path: Some(archived_path.clone()),
                 history: None,
@@ -2311,6 +2466,7 @@ mod tests {
             cwd: Some(std::env::current_dir().expect("cwd")),
             model_provider: "test-provider".to_string(),
             memory_mode: ThreadMemoryMode::Enabled,
+            rollout_image_mode: RolloutImageMode::Inline,
         }
     }
 

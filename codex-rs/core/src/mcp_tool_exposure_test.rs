@@ -1,3 +1,4 @@
+use codex_mcp::McpServerKey;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -20,7 +21,7 @@ use crate::config::ConfigBuilder;
 use crate::config::test_config;
 use tempfile::tempdir;
 
-fn make_mcp_tool(
+pub(super) fn make_mcp_tool(
     server_name: &str,
     tool_name: &str,
     callable_namespace: &str,
@@ -29,7 +30,7 @@ fn make_mcp_tool(
     connector_name: Option<&str>,
 ) -> ToolInfo {
     ToolInfo {
-        server_name: server_name.to_string(),
+        server_key: McpServerKey::unscoped(server_name),
         supports_parallel_tool_calls: false,
         server_origin: None,
         callable_name: callable_name.to_string(),
@@ -104,6 +105,7 @@ fn runtimes_by_name_with_catalog(
         mcp_server_catalog,
         search_tool_enabled,
         &mut handlers,
+        &SharedMcpDefinitions::default(),
         &mut registry,
     );
     registry
@@ -127,6 +129,7 @@ async fn agent_plugin_budget_hides_only_overflow_agent_tools() {
         .expect("config should build");
     let agent_config = config.mcp_servers.get()["agent"].clone();
     let legacy_config = agent_config.clone();
+    let second_config = agent_config.clone();
     let mut catalog = ResolvedMcpCatalog::builder();
     catalog.register(McpServerRegistration::from_plugin(
         "agent".to_string(),
@@ -139,6 +142,12 @@ async fn agent_plugin_budget_hides_only_overflow_agent_tools() {
         McpPluginAttribution::new("legacy@test".to_string(), "Legacy".to_string()),
         /*plugin_order*/ 1,
         legacy_config,
+    ));
+    catalog.register(McpServerRegistration::from_plugin(
+        "second".to_string(),
+        McpPluginAttribution::agent_plugin("second@test".to_string(), "Second".to_string()),
+        /*plugin_order*/ 2,
+        second_config,
     ));
     let catalog = catalog.build();
     let mut tools = (0..40)
@@ -157,6 +166,15 @@ async fn agent_plugin_budget_hides_only_overflow_agent_tools() {
             tool
         })
         .collect::<Vec<_>>();
+    let late = make_mcp_tool(
+        "second",
+        "open_report",
+        "mcp__second",
+        "open_report",
+        /*connector_id*/ None,
+        /*connector_name*/ None,
+    );
+    tools.push(late.clone());
     let oversized_name = "x".repeat(MAX_AGENT_PLUGIN_MCP_SPEC_BYTES);
     let oversized_agent_tool = make_mcp_tool(
         "agent",
@@ -176,9 +194,31 @@ async fn agent_plugin_budget_hides_only_overflow_agent_tools() {
         /*connector_name*/ None,
     );
     tools.push(legacy_tool.clone());
+    for tool in &mut tools {
+        tool.server_key = McpServerKey::in_environment(
+            codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID,
+            tool.server_name(),
+        );
+    }
 
     let runtimes = runtimes_by_name_with_catalog(
         &tools, &config, /*apps_enabled*/ false, &catalog, /*search_tool_enabled*/ false,
+    );
+    let searchable = runtimes_by_name_with_catalog(
+        &tools, &config, /*apps_enabled*/ false, &catalog, /*search_tool_enabled*/ true,
+    );
+    // Every eligible tool is searchable. Only the original catalog can enter exec.
+    for tool in tools[..40].iter().chain([&late]) {
+        let name = tool.canonical_tool_name();
+        assert!(searchable[&name].is_deferred());
+        assert_eq!(
+            searchable[&name].is_available_in_code_mode(),
+            runtimes[&name] == ToolExposure::Direct,
+        );
+    }
+    assert_eq!(
+        searchable[&oversized_agent_tool.canonical_tool_name()],
+        ToolExposure::Hidden
     );
     let agent_exposures = tools[..40]
         .iter()
@@ -254,6 +294,7 @@ async fn cached_app_handlers_still_obey_current_apps_enablement_and_tool_policy(
         &catalog,
         /*search_tool_enabled*/ false,
         &mut handlers,
+        &SharedMcpDefinitions::default(),
         &mut allowed_registry,
     );
     let cached_handler = &allowed_registry
@@ -270,6 +311,7 @@ async fn cached_app_handlers_still_obey_current_apps_enablement_and_tool_policy(
         &catalog,
         /*search_tool_enabled*/ false,
         &mut handlers,
+        &SharedMcpDefinitions::default(),
         &mut disabled_registry,
     );
     let mut restricted_registry = ToolRegistry::default();
@@ -280,6 +322,7 @@ async fn cached_app_handlers_still_obey_current_apps_enablement_and_tool_policy(
         &catalog,
         /*search_tool_enabled*/ false,
         &mut handlers,
+        &SharedMcpDefinitions::default(),
         &mut restricted_registry,
     );
     let mut restored_registry = ToolRegistry::default();
@@ -290,6 +333,7 @@ async fn cached_app_handlers_still_obey_current_apps_enablement_and_tool_policy(
         &catalog,
         /*search_tool_enabled*/ true,
         &mut handlers,
+        &SharedMcpDefinitions::default(),
         &mut restored_registry,
     );
     let restored_handler = restored_registry
@@ -378,6 +422,43 @@ async fn excludes_tools_hidden_from_model_exposure() {
 }
 
 #[tokio::test]
+async fn native_search_choice_only_hides_web_run_from_host_owned_apps() {
+    let mut config = test_config().await;
+    config.use_search_mcp = Some(false);
+    let tool = make_mcp_tool(
+        CODEX_APPS_MCP_SERVER_NAME,
+        "search_service.web_run",
+        "mcp__codex_apps__search",
+        "_service_web_run",
+        Some("connector_openai_search_service"),
+        Some("Search"),
+    );
+    let server_config = codex_mcp::hosted_plugin_runtime_mcp_server_config(
+        "https://chatgpt.com/backend-api",
+        /*apps_mcp_product_sku*/ None,
+        Some("test"),
+    );
+    let mut configured = ResolvedMcpCatalog::builder();
+    configured.register(McpServerRegistration::from_config(
+        CODEX_APPS_MCP_SERVER_NAME.to_string(),
+        server_config.clone(),
+    ));
+    let mut hosted = ResolvedMcpCatalog::builder();
+    hosted.register(McpServerRegistration::from_compatibility(
+        CODEX_APPS_MCP_SERVER_NAME.to_string(),
+        "test",
+        server_config,
+    ));
+
+    assert_eq!(
+        [configured.build(), hosted.build()].map(|catalog| {
+            filter_codex_apps_mcp_tools(std::slice::from_ref(&tool), &config, &catalog).count()
+        }),
+        [1, 0],
+    );
+}
+
+#[tokio::test]
 async fn app_tool_registration_uses_trusted_catalog_metadata_and_preserves_source_order() {
     let config = test_config().await;
     let app_tool = make_mcp_tool(
@@ -434,6 +515,7 @@ async fn app_tool_registration_uses_trusted_catalog_metadata_and_preserves_sourc
         &ResolvedMcpCatalog::default(),
         /*search_tool_enabled*/ false,
         &mut handlers,
+        &SharedMcpDefinitions::default(),
         &mut registry,
     );
 

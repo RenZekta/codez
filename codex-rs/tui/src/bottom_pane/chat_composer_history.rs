@@ -18,10 +18,12 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::app_event::AppEvent;
 use crate::app_event_sender::AppEventSender;
 use crate::bottom_pane::MentionBinding;
+use crate::bottom_pane::QueuedInputAction;
 use crate::mention_codec::decode_history_mentions_with_at_mentions;
 use codex_message_history::HistoryBatchCursor;
 use codex_protocol::ThreadId;
@@ -45,7 +47,7 @@ pub(crate) struct HistoryEntry {
     /// Local image paths captured alongside `text_elements`.
     pub(crate) local_image_paths: Vec<PathBuf>,
     /// Remote image URLs restored with this draft.
-    pub(crate) remote_image_urls: Vec<String>,
+    pub(crate) remote_image_urls: Vec<Arc<str>>,
     /// Mention bindings for tool/app/skill references inside `text`.
     pub(crate) mention_bindings: Vec<MentionBinding>,
     /// Placeholder-to-payload pairs used to restore large paste content.
@@ -53,11 +55,28 @@ pub(crate) struct HistoryEntry {
 }
 
 impl HistoryEntry {
+    // History has no command flag. Preserve the leading-space escape for model prompts
+    // even if the next model interprets /goal differently.
+    pub(super) fn for_action(mut self, action: QueuedInputAction) -> Self {
+        if matches!(
+            action,
+            QueuedInputAction::Literal | QueuedInputAction::Plain
+        ) && super::slash_commands::is_goal_prompt(&self.text)
+        {
+            self.text.insert(0, ' ');
+            for element in &mut self.text_elements {
+                element.byte_range.start += 1;
+                element.byte_range.end += 1;
+            }
+        }
+        self
+    }
+
     /// Creates a text-only history entry and decodes persisted mention bindings.
     ///
     /// Persistent history does not store attachments or original element metadata; selected task
-    /// elements are recovered from encoded links. Local in-session submissions should be
-    /// recorded with the full `HistoryEntry` value built by the composer; using `new` for a local
+    /// and tool elements are recovered from encoded links. Local in-session submissions
+    /// should use the full `HistoryEntry` built by the composer; using `new` for a local
     /// image or paste submission would make recall lose placeholder ownership.
     pub(crate) fn new(text: String) -> Self {
         Self::new_with_at_mentions(text, /*at_mentions_enabled*/ true)
@@ -66,7 +85,7 @@ impl HistoryEntry {
     pub(crate) fn new_with_at_mentions(text: String, at_mentions_enabled: bool) -> Self {
         let decoded = decode_history_mentions_with_at_mentions(&text, at_mentions_enabled);
         let text_elements = decoded
-            .task_mention_ranges
+            .linked_mention_ranges
             .into_iter()
             .map(|range| TextElement::new(range.into(), /*placeholder*/ None))
             .collect();
@@ -111,7 +130,7 @@ impl HistoryEntry {
         text_elements: Vec<TextElement>,
         local_image_paths: Vec<PathBuf>,
         pending_pastes: Vec<(String, String)>,
-        remote_image_urls: Vec<String>,
+        remote_image_urls: Vec<Arc<str>>,
     ) -> Self {
         Self {
             text,
@@ -127,6 +146,7 @@ impl HistoryEntry {
 /// State machine that manages shell-style history navigation (Up/Down) inside
 /// the chat composer. This struct is intentionally decoupled from the
 /// rendering widget so the logic remains isolated and easier to test.
+#[derive(Clone)]
 pub(crate) struct ChatComposerHistory {
     /// Thread that owns persistent lookup responses for this metadata snapshot.
     thread_id: Option<ThreadId>,
@@ -321,6 +341,7 @@ impl ChatComposerHistory {
     }
 
     pub fn record_replayed_submission(&mut self, entry: HistoryEntry) {
+        let entry = entry.for_action(QueuedInputAction::Literal);
         if self.record_local_submission_inner(entry.clone()) {
             self.replay_seeded_history.push(entry);
         }
@@ -348,6 +369,15 @@ impl ChatComposerHistory {
 
         self.local_history.push(entry);
         true
+    }
+
+    /// Track the displayed text when a composer normalizes a recalled entry.
+    pub(super) fn record_recalled_text(&mut self, text: String) {
+        self.last_history_text = Some(text);
+    }
+
+    pub(super) fn is_navigating(&self) -> bool {
+        self.history_cursor.is_some()
     }
 
     /// Resets normal history navigation so the next Up key resumes from the newest entry.
@@ -553,7 +583,7 @@ impl ChatComposerHistory {
                     .map(HistoryEntryResponse::Found)
                     .unwrap_or(HistoryEntryResponse::Ignored);
             }
-            self.last_history_text = Some(entry.text.clone());
+            self.record_recalled_text(entry.text.clone());
             return HistoryEntryResponse::Found(entry);
         }
 
@@ -787,7 +817,7 @@ impl ChatComposerHistory {
 
     fn search_match(&mut self, offset: usize, entry: HistoryEntry) -> HistorySearchResult {
         self.history_cursor = Some(offset as isize);
-        self.last_history_text = Some(entry.text.clone());
+        self.record_recalled_text(entry.text.clone());
         if let Some(search) = self.search.as_mut() {
             search.selected_offset = Some(offset);
             search.record_match(offset, &entry);
@@ -816,7 +846,7 @@ impl ChatComposerHistory {
 
         let history_match = self.search.as_ref()?.unique_matches[next_index].clone();
         self.history_cursor = Some(history_match.offset as isize);
-        self.last_history_text = Some(history_match.entry.text.clone());
+        self.record_recalled_text(history_match.entry.text.clone());
         if let Some(search) = self.search.as_mut() {
             search.select_match(next_index);
         }
@@ -863,7 +893,7 @@ impl ChatComposerHistory {
                     continue;
                 }
                 self.pending_navigation_direction = None;
-                self.last_history_text = Some(entry.text.clone());
+                self.record_recalled_text(entry.text.clone());
                 return Some(entry);
             }
 
@@ -1060,7 +1090,10 @@ mod tests {
             disabled,
             HistoryEntryResponse::Found(HistoryEntry {
                 text: "$sample and $figma".to_string(),
-                text_elements: Vec::new(),
+                text_elements: vec![
+                    TextElement::new((0..7).into(), /*placeholder*/ None),
+                    TextElement::new((12..18).into(), /*placeholder*/ None)
+                ],
                 local_image_paths: Vec::new(),
                 remote_image_urls: Vec::new(),
                 mention_bindings: vec![
@@ -1091,7 +1124,10 @@ mod tests {
             enabled,
             HistoryEntryResponse::Found(HistoryEntry {
                 text: "@sample and $figma".to_string(),
-                text_elements: Vec::new(),
+                text_elements: vec![
+                    TextElement::new((0..7).into(), /*placeholder*/ None),
+                    TextElement::new((12..18).into(), /*placeholder*/ None)
+                ],
                 local_image_paths: Vec::new(),
                 remote_image_urls: Vec::new(),
                 mention_bindings: vec![
@@ -1186,13 +1222,15 @@ mod tests {
     }
 
     #[test]
-    fn search_matches_local_history_and_stops_at_boundaries() {
+    fn local_history_search_skips_duplicates_and_stops_at_boundaries() {
         let (tx, _rx) = unbounded_channel::<AppEvent>();
         let tx = AppEventSender::new(tx);
 
         let mut history = ChatComposerHistory::new();
         history.record_local_submission(HistoryEntry::new("git status".to_string()));
         history.record_local_submission(HistoryEntry::new("cargo test -p codex-tui".to_string()));
+        history.record_local_submission(HistoryEntry::new("git status".to_string()));
+        history.record_local_submission(HistoryEntry::new("cargo fmt".to_string()));
         history.record_local_submission(HistoryEntry::new("git diff".to_string()));
 
         assert_eq!(
@@ -1242,55 +1280,6 @@ mod tests {
         );
         assert_eq!(
             HistorySearchResult::AtBoundary,
-            history.search(
-                "git",
-                HistorySearchDirection::Newer,
-                /*restart*/ false,
-                &tx
-            )
-        );
-    }
-
-    #[test]
-    fn search_skips_duplicate_local_matches() {
-        let (tx, _rx) = unbounded_channel::<AppEvent>();
-        let tx = AppEventSender::new(tx);
-
-        let mut history = ChatComposerHistory::new();
-        history.record_local_submission(HistoryEntry::new("git status".to_string()));
-        history.record_local_submission(HistoryEntry::new("cargo test -p codex-tui".to_string()));
-        history.record_local_submission(HistoryEntry::new("git status".to_string()));
-        history.record_local_submission(HistoryEntry::new("git diff".to_string()));
-
-        assert_eq!(
-            HistorySearchResult::Found(HistoryEntry::new("git diff".to_string())),
-            history.search(
-                "git",
-                HistorySearchDirection::Older,
-                /*restart*/ true,
-                &tx
-            )
-        );
-        assert_eq!(
-            HistorySearchResult::Found(HistoryEntry::new("git status".to_string())),
-            history.search(
-                "git",
-                HistorySearchDirection::Older,
-                /*restart*/ false,
-                &tx
-            )
-        );
-        assert_eq!(
-            HistorySearchResult::AtBoundary,
-            history.search(
-                "git",
-                HistorySearchDirection::Older,
-                /*restart*/ false,
-                &tx
-            )
-        );
-        assert_eq!(
-            HistorySearchResult::Found(HistoryEntry::new("git diff".to_string())),
             history.search(
                 "git",
                 HistorySearchDirection::Newer,
@@ -1595,7 +1584,7 @@ mod tests {
         );
 
         history.reset_navigation();
-        assert!(history.history_cursor.is_none());
+        assert!(!history.is_navigating());
         assert!(history.last_history_text.is_none());
 
         assert_eq!(

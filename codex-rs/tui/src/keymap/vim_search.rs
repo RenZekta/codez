@@ -1,5 +1,4 @@
-//! Search bindings shared by normal and operator-pending input. Existing explicit Vim
-//! bindings win over new defaults; explicit search conflicts remain configuration errors.
+//! Fallback shortcuts yield to explicit bindings in overlapping contexts.
 
 use super::bindings::configured_binding_for_action;
 use super::*;
@@ -25,8 +24,68 @@ impl Default for VimSearchKeymap {
     }
 }
 
-impl RuntimeKeymap {
-    pub(super) fn configure_vim_search(&mut self, config: &TuiKeymap) -> Result<(), String> {
+impl RuntimeKeymapData {
+    pub(super) fn configure_fallback_bindings(
+        &mut self,
+        config: &TuiKeymap,
+        pane_chords: &[chords::RuntimeChordBinding],
+    ) -> Result<(), String> {
+        for (context, name) in [
+            (KeymapContext::Global, "back"),
+            (KeymapContext::Global, "forward"),
+            (KeymapContext::Global, "find_transcript"),
+            (KeymapContext::Pager, "find"),
+            (KeymapContext::Pager, "mark_markdown"),
+        ] {
+            let target = bindings::KeymapActionId {
+                context,
+                action: name,
+            };
+            if configured_binding_for_action(config, target).is_some_and(Option::is_some) {
+                continue;
+            }
+            let conflicts = |action: bindings::KeymapActionId| {
+                action.overlaps(target)
+                    || name == "mark_markdown"
+                        && KeymapContextSet::transcript().contains_action(action)
+                    || name == "find_transcript" && action.context == KeymapContext::Approval
+            };
+            // Back and Forward must also yield to existing workspace prefixes.
+            let pane_chords = if target.is_view_navigation() {
+                pane_chords
+            } else {
+                &[]
+            };
+            let configured: Vec<_> = runtime_action_bindings(self)
+                .filter(|action| {
+                    conflicts(action.id)
+                        && bindings::configured_binding_for_action(config, action.id)
+                            .is_some_and(Option::is_some)
+                })
+                .flat_map(|action| action.bindings.iter().copied())
+                .chain(
+                    self.chords
+                        .bindings
+                        .iter()
+                        .chain(pane_chords)
+                        .filter(|chord| conflicts(chord.action))
+                        .map(|chord| chord.chord.prefix),
+                )
+                .collect();
+            let bindings = match name {
+                "back" => &mut self.app.back,
+                "forward" => &mut self.app.forward,
+                "find_transcript" => &mut self.app.find_transcript,
+                "mark_markdown" => &mut self.pager.mark_markdown,
+                _ => &mut self.pager.find,
+            };
+            bindings.retain(|binding| {
+                let (code, modifiers) = binding.parts();
+                let event = KeyEvent::new(code, modifiers);
+                !configured.is_pressed(event)
+                    && !(target.is_view_navigation() && self.chords.leader.is_pressed(event))
+            });
+        }
         let others: Vec<_> = runtime_action_bindings(self)
             .filter(|binding| {
                 matches!(
@@ -45,7 +104,6 @@ impl RuntimeKeymap {
         ];
         for (action, configured, bindings) in &mut actions {
             let path = format!("tui.keymap.vim_search.{action}");
-            **bindings = resolve_bindings(configured.as_ref(), bindings, &path)?;
             if configured.is_none() {
                 bindings.retain(|key| {
                     !others.iter().any(|other| {

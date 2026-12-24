@@ -14,11 +14,13 @@ use codex_app_server_protocol::ExternalAgentConfigDetectResponse;
 use codex_app_server_protocol::ExternalAgentConfigImportCompletedNotification;
 use codex_app_server_protocol::ExternalAgentConfigImportResponse;
 use codex_app_server_protocol::ExternalAgentConfigMigrationItemType;
-use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadListResponse;
 use codex_app_server_protocol::ThreadReadResponse;
+use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::UserInput;
+use core_test_support::responses;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::json;
@@ -81,6 +83,13 @@ impl ImportFixture {
 
     fn append(&self, records: &[(&str, &str)]) -> Result<()> {
         self.append_to(&self.session_path, records)
+    }
+
+    fn append_summary(&self, text: &str) -> Result<()> {
+        let boundary = json!({"type": "system", "subtype": "compact_boundary"});
+        let mut summary = source_record(&self.project_root, "user", text);
+        summary["isCompactSummary"] = json!(true);
+        self.append_raw(&format!("{boundary}\n{summary}\n"))
     }
 
     fn append_to(&self, session_path: &Path, records: &[(&str, &str)]) -> Result<()> {
@@ -185,6 +194,26 @@ impl ImportFixture {
         Ok(())
     }
 
+    async fn send_native_turn(&mut self, thread_id: &str) -> Result<()> {
+        self.resume(thread_id).await?;
+        let environment = self.app_server.auto_env_params()?;
+        timeout(
+            TIMEOUT,
+            self.app_server
+                .start_turn_and_wait_for_completion(TurnStartParams {
+                    thread_id: thread_id.to_string(),
+                    input: vec![UserInput::Text {
+                        text: NATIVE_USER.to_string(),
+                        text_elements: Vec::new(),
+                    }],
+                    environments: Some(vec![environment]),
+                    ..Default::default()
+                }),
+        )
+        .await??;
+        Ok(())
+    }
+
     async fn restart(&mut self) -> Result<()> {
         timeout(TIMEOUT, self.app_server.shutdown_gracefully()).await??;
         self.app_server = start_app_server(self._codex_home.path()).await?;
@@ -229,21 +258,48 @@ async fn start_app_server(codex_home: &Path) -> Result<TestAppServer> {
 fn assert_history(response: &ThreadReadResponse, expected: &[(&str, &str)]) {
     let mut actual = Vec::new();
     let mut markers = 0;
-    for item in response.thread.turns.iter().flat_map(|turn| &turn.items) {
+    for item in response.thread.turns.iter().flat_map(Turn::item_payloads) {
         match item {
-            ThreadItem::UserMessage { content, .. } => {
+            ThreadItemPayload::UserMessage { content, .. } => {
                 actual.extend(content.iter().filter_map(|input| match input {
                     UserInput::Text { text, .. } => Some(("user", text.as_str())),
                     _ => None,
                 }));
             }
-            ThreadItem::AgentMessage { text, .. } if text == IMPORT_MARKER => markers += 1,
-            ThreadItem::AgentMessage { text, .. } => actual.push(("assistant", text.as_str())),
+            ThreadItemPayload::AgentMessage { text, .. } if text == IMPORT_MARKER => markers += 1,
+            ThreadItemPayload::AgentMessage { text, .. } => {
+                actual.push(("assistant", text.as_str()))
+            }
             _ => {}
         }
     }
     assert_eq!(actual.as_slice(), expected);
     assert_eq!(markers, 1, "the import marker must appear exactly once");
+}
+
+#[tokio::test]
+async fn backgrounded_session_imports_only_its_continuation() -> Result<()> {
+    let mut fixture = ImportFixture::new().await?;
+    let continuation = fixture.session_path.with_file_name("background.jsonl");
+    std::fs::copy(&fixture.session_path, &continuation)?;
+    fixture.append_to(&continuation, &[("assistant", LATE_ASSISTANT)])?;
+    fixture.append_raw(&format!(
+        "{}\n",
+        json!({
+            "type": "continued-in",
+            "sessionId": "session",
+            "continuedInSessionId": "background",
+        })
+    ))?;
+
+    let imported = fixture.import_one().await?;
+    assert_eq!(fixture.thread_count().await?, 1);
+    assert_history(
+        &fixture.read(&imported).await?,
+        &[("user", FIRST_USER), ("assistant", LATE_ASSISTANT)],
+    );
+    assert!(fixture.detect().await?.items.is_empty());
+    Ok(())
 }
 
 #[tokio::test]
@@ -289,6 +345,66 @@ async fn concurrent_changed_sessions_checkpoint_without_lost_update() -> Result<
 }
 
 #[tokio::test]
+async fn imported_compactions_preserve_scrollback_and_resume_from_the_latest_summary() -> Result<()>
+{
+    let server = responses::start_mock_server().await;
+    let log = responses::mount_sse_once(
+        &server,
+        responses::sse(vec![
+            responses::ev_assistant_message("m1", NATIVE_ASSISTANT),
+            responses::ev_completed("r1"),
+        ]),
+    )
+    .await;
+    let mut fixture = ImportFixture::new().await?;
+    MockResponsesConfig::new(&server.uri())
+        .with_root_config("model_auto_compact_token_limit = 20000")
+        .with_provider_config("supports_websockets = false")
+        .write(fixture._codex_home.path())?;
+    fixture.restart().await?;
+
+    let huge = "archived fixture payload ".repeat(6_000);
+    fixture.append(&[("assistant", &huge)])?;
+    fixture.append_summary("first summary")?;
+    let original = fixture.import_one().await?;
+    fixture.append(&[("user", SECOND_USER), ("assistant", SECOND_LATE_ASSISTANT)])?;
+    fixture.append_summary("latest summary")?;
+    assert_eq!(fixture.import_one().await?, original);
+    fixture.append(&[("user", LATER_USER), ("assistant", LATE_ASSISTANT)])?;
+    assert_eq!(fixture.import_one().await?, original);
+
+    assert_history(
+        &fixture.read(&original).await?,
+        &[
+            ("user", FIRST_USER),
+            ("assistant", &huge),
+            ("user", "first summary"),
+            ("user", SECOND_USER),
+            ("assistant", SECOND_LATE_ASSISTANT),
+            ("user", "latest summary"),
+            ("user", LATER_USER),
+            ("assistant", LATE_ASSISTANT),
+        ],
+    );
+    fixture.send_native_turn(&original).await?;
+
+    let input = log.single_request().body_json()["input"].to_string();
+    for omitted in [
+        FIRST_USER,
+        "archived fixture payload",
+        "first summary",
+        SECOND_USER,
+        SECOND_LATE_ASSISTANT,
+    ] {
+        assert!(!input.contains(omitted), "replayed {omitted}");
+    }
+    for included in ["latest summary", LATER_USER, LATE_ASSISTANT, NATIVE_USER] {
+        assert_eq!(input.matches(included).count(), 1, "expected {included}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn active_target_is_deferred_without_checkpoint() -> Result<()> {
     let mut fixture = ImportFixture::new().await?;
     let original = fixture.import_one().await?;
@@ -308,23 +424,7 @@ async fn cold_diverged_target_is_deferred_without_checkpoint() -> Result<()> {
     MockResponsesConfig::new(&model.uri()).write(fixture._codex_home.path())?;
     fixture.restart().await?;
     let original = fixture.import_one().await?;
-    fixture.resume(&original).await?;
-    let environment = fixture.app_server.auto_env_params()?;
-    timeout(
-        TIMEOUT,
-        fixture
-            .app_server
-            .start_turn_and_wait_for_completion(TurnStartParams {
-                thread_id: original.clone(),
-                input: vec![UserInput::Text {
-                    text: NATIVE_USER.to_string(),
-                    text_elements: Vec::new(),
-                }],
-                environments: Some(vec![environment]),
-                ..Default::default()
-            }),
-    )
-    .await??;
+    fixture.send_native_turn(&original).await?;
 
     fixture.restart().await?;
     let ledger_before = std::fs::read(fixture.ledger_path())?;

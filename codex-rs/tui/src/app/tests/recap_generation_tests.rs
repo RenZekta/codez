@@ -3,6 +3,9 @@ use crate::app::session_lifecycle::ThreadAttachPresentation;
 use crate::app::tests::session_lifecycle_requests::recorded_params;
 use crate::app::tests::session_lifecycle_requests::start_recording_remote_app_server;
 use crate::app_event::RecapTrigger;
+use crate::temporary_structured_request::TemporaryThreadKind;
+use codex_app_server_client::AppServerClient;
+use codex_model_provider_info::ModelProviderInfo;
 use core_test_support::responses;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
@@ -33,30 +36,35 @@ fn render_chat_widget(app: &App) -> String {
         .join("\n")
 }
 
-fn prepare_eligible_recap(app: &mut App, thread_id: ThreadId) {
-    app.active_thread_id = Some(thread_id);
+async fn prepare_eligible_recap(app: &mut App, thread_id: ThreadId) {
+    app.bind_thread_view(Some(thread_id));
     app.transcript_cells
         .push(Arc::new(crate::history_cell::UserHistoryCell {
             message: "Finish the recap implementation".to_string(),
+            presentation: Default::default(),
             text_elements: Vec::new(),
             local_image_paths: Vec::new(),
             remote_image_urls: Vec::new(),
         }));
-    let ready_at = Instant::now() - recap::RECAP_DELAY;
+    let ready_at = Instant::now();
     app.recap.note_focus_lost(ready_at);
     for _ in 0..3 {
         app.recap
             .note_turn_finished(&TurnStatus::Completed, ready_at);
     }
+    // Advance the scheduler's clock instead of subtracting from the host's uptime.
+    tokio::time::pause();
+    tokio::time::advance(recap::RECAP_DELAY).await;
+    tokio::time::resume();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn recap_generation_uses_bounded_structured_request_and_inserts_result() -> Result<()> {
     let chunks = [
         ev_response_created("recap-response"),
         ev_assistant_message(
             "recap-message",
-            r#"{"recap":"Finished parsing. Next: run focused tests."}"#,
+            r#"{"summary":"Finished parsing.","next_action":"Run focused tests."}"#,
         ),
         ev_completed("recap-response"),
     ]
@@ -111,7 +119,23 @@ stream_max_retries = 0
     .await?;
     while app_event_rx.try_recv().is_ok() {}
 
-    prepare_eligible_recap(&mut app, thread_id);
+    prepare_eligible_recap(&mut app, thread_id).await;
+    app.transcript_cells
+        .push(Arc::new(crate::history_cell::AgentMarkdownCell::new(
+            format!(
+                "Parser fix implemented. {} What should empty input do?",
+                "progress ".repeat(/*n*/ 5_000)
+            ),
+            std::path::Path::new("."),
+        )));
+    app.transcript_cells
+        .push(Arc::new(crate::history_cell::UserHistoryCell {
+            message: "Keep follow-up work queued.".to_string(),
+            presentation: Default::default(),
+            text_elements: Vec::new(),
+            local_image_paths: Vec::new(),
+            remote_image_urls: Vec::new(),
+        }));
 
     app.handle_event(
         &mut tui,
@@ -138,7 +162,7 @@ stream_max_retries = 0
                 }
                 event = app_server.next_event() => {
                     let event = event.expect("app-server event stream");
-                    app.handle_app_server_event(&app_server, event).await;
+                    app.handle_backend_event(&app_server, event).await;
                 }
             }
         }
@@ -163,7 +187,8 @@ stream_max_retries = 0
             .collect::<Vec<_>>(),
         vec![
             "Conversation recap",
-            "Finished parsing. Next: run focused tests.",
+            "Finished parsing.",
+            "Next: Run focused tests.",
         ]
     );
 
@@ -182,7 +207,20 @@ stream_max_retries = 0
         "prompt: {prompt}\nrequest: {request}"
     );
     assert!(prompt.len() <= recap::RECAP_PROMPT_MAX_BYTES);
+    assert!(prompt.contains("Assistant: Parser fix implemented."));
+    assert!(prompt.contains("What should empty input do?"));
+    assert!(prompt.contains("[... excerpted ...]"));
+    assert_eq!(
+        prompt
+            .matches("Pending user request: Keep follow-up work queued.")
+            .count(),
+        1
+    );
     assert_eq!(request["text"]["format"]["type"], "json_schema");
+    assert_eq!(
+        request["text"]["format"]["schema"]["required"],
+        serde_json::json!(["summary", "next_action"])
+    );
     assert_eq!(request["tools"], serde_json::json!([]));
 
     app_server.shutdown().await?;
@@ -191,13 +229,15 @@ stream_max_retries = 0
 }
 
 #[tokio::test]
-async fn manual_recap_bypasses_automatic_eligibility_and_reports_failure() -> Result<()> {
+async fn manual_recap_works_when_auto_recap_disabled() -> Result<()> {
     let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
+    app.local_settings.tui.auto_recap = false;
     let thread_id = ThreadId::new();
-    app.active_thread_id = Some(thread_id);
+    app.bind_thread_view(Some(thread_id));
     app.transcript_cells
         .push(Arc::new(crate::history_cell::UserHistoryCell {
             message: "Summarize this conversation".to_string(),
+            presentation: Default::default(),
             text_elements: Vec::new(),
             local_image_paths: Vec::new(),
             remote_image_urls: Vec::new(),
@@ -205,6 +245,8 @@ async fn manual_recap_bypasses_automatic_eligibility_and_reports_failure() -> Re
     let (mut app_server, _requests, proxy) = start_recording_remote_app_server(&app.config).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
 
+    // An automatic request must not occupy the slot needed by a manual request.
+    app.request_recap(&app_server, thread_id, RecapTrigger::Automatic);
     app.handle_event(
         &mut tui,
         &mut app_server,
@@ -243,7 +285,7 @@ async fn manual_recap_bypasses_automatic_eligibility_and_reports_failure() -> Re
     app.handle_event(&mut tui, &mut app_server, started_event)
         .await?;
 
-    assert_eq!(app.temporary_structured_requests.len(), 1);
+    assert_eq!(app.threads.temporary_structured_requests.len(), 1);
     assert!(
         app.handle_generated_recap(
             request,
@@ -267,8 +309,136 @@ async fn manual_recap_bypasses_automatic_eligibility_and_reports_failure() -> Re
         "rendered error: {rendered:?}"
     );
 
+    // A completion quarantined during reconnect must not leave the next recap stuck as busy.
+    app.app_server_target = AppServerTarget::Remote {
+        endpoint: crate::RemoteAppServerEndpoint::WebSocket {
+            websocket_url: "ws://127.0.0.1:1".into(),
+            auth_token: None,
+        },
+    };
+    app.request_recap(&app_server, thread_id, RecapTrigger::Manual);
+    let stale = tokio::time::timeout(Duration::from_secs(/*secs*/ 5), app_event_rx.recv())
+        .await?
+        .expect("recap completion before disconnect");
+    assert!(matches!(stale, AppEvent::RecapStarted { .. }));
+    assert!(app.begin_reconnect());
+    app.handle_event(&mut tui, &mut app_server, stale).await?;
+    while app_event_rx.try_recv().is_ok() {}
+    app.reconnect.offline = false;
+    app.request_recap(&app_server, thread_id, RecapTrigger::Manual);
+    let next = tokio::time::timeout(Duration::from_secs(/*secs*/ 5), app_event_rx.recv()).await?;
+    assert!(
+        matches!(next, Some(AppEvent::RecapStarted { .. })),
+        "{next:?}"
+    );
+
     app_server.shutdown().await?;
     proxy.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cloud_recap_stays_idle_and_reports_manual_unavailability() -> Result<()> {
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let thread_id = ThreadId::new();
+    let (client, mut commands, _server_events) =
+        codex_app_server_client::CloudClient::channel(/*capacity*/ 1);
+    let app_server = AppServerSession::new(
+        crate::backend_id::BackendId::new(),
+        AppServerClient::Cloud(client),
+        crate::app_server_session::ThreadParamsMode::Cloud,
+    );
+    while events.try_recv().is_ok() {}
+
+    app.request_recap(&app_server, thread_id, RecapTrigger::Automatic);
+    app.request_recap(&app_server, thread_id, RecapTrigger::Manual);
+
+    assert!(commands.try_recv().is_err());
+    let observed = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+    assert!(
+        !observed
+            .iter()
+            .any(|event| matches!(event, AppEvent::RecapStarted { .. }))
+    );
+    let messages = observed
+        .into_iter()
+        .filter_map(|event| match event {
+            AppEvent::InsertHistoryCell(cell) => {
+                Some(lines_to_single_string(&cell.transcript_lines(/*width*/ 80)))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    insta::assert_snapshot!(
+        messages.join("\n"),
+        @"■ Conversation recaps are not available for cloud conversations."
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_recap_opt_out_blocks_requests_and_cleans_up_pending_start() -> Result<()> {
+    let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
+    let thread_id = ThreadId::new();
+    prepare_eligible_recap(&mut app, thread_id).await;
+    let (mut app_server, requests, proxy) = start_recording_remote_app_server(&app.config).await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    app.local_settings.tui.auto_recap = false;
+    app.schedule_recap_check(thread_id, Instant::now());
+    app.request_recap(&app_server, thread_id, RecapTrigger::Automatic);
+    app.handle_event(
+        &mut tui,
+        &mut app_server,
+        AppEvent::CheckRecap { thread_id },
+    )
+    .await?;
+    tokio::task::yield_now().await;
+
+    assert!(app_event_rx.try_recv().is_err());
+    assert_eq!(
+        recorded_params(&requests, "thread/start"),
+        Vec::<Value>::new()
+    );
+    let rendered = app
+        .transcript_cells
+        .iter()
+        .flat_map(|cell| cell.display_lines(/*width*/ 80))
+        .collect::<Vec<_>>();
+
+    app.local_settings.tui.auto_recap = true;
+    app.request_recap(&app_server, thread_id, RecapTrigger::Automatic);
+    let started_event = tokio::time::timeout(Duration::from_secs(/*secs*/ 5), app_event_rx.recv())
+        .await?
+        .expect("recap start event");
+    assert!(matches!(started_event, AppEvent::RecapStarted { .. }));
+    app.local_settings.tui.auto_recap = false;
+    app.handle_event(&mut tui, &mut app_server, started_event)
+        .await?;
+    tokio::time::timeout(Duration::from_secs(/*secs*/ 5), async {
+        while recorded_params(&requests, "thread/unsubscribe").is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+
+    // Finish the unsubscribe round trip before shutting down the recording proxy.
+    app_server
+        .thread_loaded_list(codex_app_server_protocol::ThreadLoadedListParams {
+            cursor: None,
+            limit: None,
+        })
+        .await?;
+    assert_eq!(
+        recorded_params(&requests, "turn/start"),
+        Vec::<Value>::new()
+    );
+    assert!(app.threads.temporary_structured_requests.is_empty());
+    app_server.shutdown().await?;
+    proxy.await??;
+    insta::assert_snapshot!(
+        "auto_recap_disabled_transcript",
+        lines_to_single_string(&rendered)
+    );
     Ok(())
 }
 
@@ -286,6 +456,7 @@ async fn recap_generation_uses_remote_workspace_cwd() -> Result<()> {
     app.transcript_cells
         .push(Arc::new(crate::history_cell::UserHistoryCell {
             message: "Finish the recap implementation".to_string(),
+            presentation: Default::default(),
             text_elements: Vec::new(),
             local_image_paths: Vec::new(),
             remote_image_urls: Vec::new(),
@@ -315,7 +486,7 @@ async fn temporary_recap_threads_disable_memories_and_remote_mcp_servers() -> Re
     let codex_home = tempdir()?;
     std::fs::write(
         codex_home.path().join("config.toml"),
-        "[mcp_servers.filesystem]\ncommand = 'true'\n",
+        "features.context_management.experimental_mode = true\n[mcp_servers.filesystem]\ncommand = 'true'\n",
     )?;
     app.config.codex_home = codex_home.path().to_path_buf().abs();
     app.config.sqlite = codex_state::SqliteConfig::new_for_testing(codex_home.path().abs());
@@ -323,6 +494,7 @@ async fn temporary_recap_threads_disable_memories_and_remote_mcp_servers() -> Re
 
     let config = app.chat_widget.config_ref();
     let options = crate::temporary_structured_request::TemporaryStructuredThreadOptions {
+        kind: TemporaryThreadKind::Recap,
         model: app.chat_widget.current_model().to_string(),
         model_provider: config.model_provider_id.clone(),
         cwd: config.cwd.display().to_string(),
@@ -330,17 +502,66 @@ async fn temporary_recap_threads_disable_memories_and_remote_mcp_servers() -> Re
             .permissions
             .active_permission_profile()
             .map(|profile| profile.id),
-        mcp_server_names: Vec::new(),
     };
-    crate::temporary_structured_request::start_temporary_thread(
+    let response = crate::temporary_structured_request::start_temporary_thread(
         &app_server.request_handle(),
         options,
     )
     .await?;
+    let thread_id = ThreadId::from_string(&response.thread.id)?;
+    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    app.threads
+        .temporary_structured_requests
+        .insert(thread_id, (TemporaryThreadKind::Recap, sender));
+    // Even if a hidden thread reaches visible routing, it must not prompt.
+    app.bind_task_root(thread_id);
+    app.bind_thread_view(Some(thread_id));
+    for request in [
+        exec_approval_request(thread_id, "turn", "item", /*approval_id*/ None),
+        request_user_input_request(thread_id, "turn", "item"),
+    ] {
+        app.handle_app_server_event(
+            &app_server,
+            codex_app_server_client::AppServerEvent::ServerRequest(Box::new(request.clone())),
+        )
+        .await;
+        assert!(
+            !app.threads
+                .pending_app_server_requests
+                .contains_server_request(&request)
+        );
+    }
+
+    // A managed policy can also cause an ephemeral title to ask for input.
+    // Its request stays unanswered and never enters the visible chat.
+    let title_id = ThreadId::new();
+    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    app.threads
+        .temporary_structured_requests
+        .insert(title_id, (TemporaryThreadKind::Title, sender));
+    let question = request_user_input_request(title_id, "title-turn", "question");
+    app.handle_app_server_event(
+        &app_server,
+        codex_app_server_client::AppServerEvent::ServerRequest(Box::new(question.clone())),
+    )
+    .await;
+    assert!(
+        !app.threads
+            .pending_app_server_requests
+            .contains_server_request(&question)
+    );
 
     let starts = recorded_params(&requests, "thread/start");
     assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["sandbox"], "read-only");
+    assert_eq!(starts[0]["permissions"], serde_json::Value::Null);
+    assert_eq!(starts[0]["config"]["default_permissions"], ":read-only");
     assert_eq!(starts[0]["config"]["features.memories"], false);
+    assert_eq!(starts[0]["config"]["features.context_management"], false);
+    assert_eq!(starts[0]["config"]["features.token_budget"], false);
+    assert_eq!(starts[0]["config"]["tools.history"], false);
+    assert_eq!(starts[0]["config"]["tools.notes.enabled"], false);
+    assert_eq!(starts[0]["config"]["tools.notes.recent"], "none");
     assert!(starts[0]["config"].get("features.memory_tool").is_none());
     assert_eq!(
         starts[0]["config"]["mcp_servers"]["filesystem"]["enabled"],
@@ -349,6 +570,24 @@ async fn temporary_recap_threads_disable_memories_and_remote_mcp_servers() -> Re
 
     app_server.shutdown().await?;
     proxy.await??;
+    assert_eq!(
+        requests
+            .lock()
+            .expect("request recorder lock")
+            .iter()
+            .filter(|request| request.method == "server/request/error")
+            .map(|request| (request.id.clone(), request.params.clone()))
+            .collect::<Vec<_>>(),
+        [1, 2]
+            .map(|id| (
+                AppServerRequestId::Integer(id),
+                Some(serde_json::json!({
+                    "code": -32000,
+                    "message": "temporary structured threads cannot request tools or user interaction"
+                }))
+            ))
+            .to_vec()
+    );
     Ok(())
 }
 
@@ -356,7 +595,7 @@ async fn temporary_recap_threads_disable_memories_and_remote_mcp_servers() -> Re
 async fn recap_check_rejects_a_non_displayed_thread() -> Result<()> {
     let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
     let displayed_thread_id = ThreadId::new();
-    prepare_eligible_recap(&mut app, displayed_thread_id);
+    prepare_eligible_recap(&mut app, displayed_thread_id).await;
     while app_event_rx.try_recv().is_ok() {}
     let (mut app_server, requests, proxy) = start_recording_remote_app_server(&app.config).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
@@ -386,9 +625,8 @@ async fn recap_check_rejects_a_non_displayed_thread() -> Result<()> {
 async fn recap_check_rejects_a_running_turn() -> Result<()> {
     let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
     let thread_id = ThreadId::new();
-    prepare_eligible_recap(&mut app, thread_id);
-    app.chat_widget
-        .handle_thread_session(test_thread_session(thread_id, app.config.cwd.to_path_buf()));
+    prepare_eligible_recap(&mut app, thread_id).await;
+    app.configure_test_thread(thread_id);
     app.chat_widget.handle_server_notification(
         turn_started_notification(thread_id, "active-turn"),
         /*replay_kind*/ None,

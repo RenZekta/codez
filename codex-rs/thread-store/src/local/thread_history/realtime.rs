@@ -6,6 +6,8 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::super::LocalThreadStore;
+use super::images::ImageHydration;
+use super::images::hydrate_projected_payloads;
 use super::read::validate_thread_for_paginated_reads;
 use super::segment_paging::validate_page_size;
 use super::sqlite_integer;
@@ -52,7 +54,12 @@ pub(in crate::local) async fn list_timeline(
     .await?;
     validate_page_size(params.page_size)?;
 
-    let lineage = store.resolve_rollout_lineage(params.thread_id).await?;
+    let lineage = store
+        .resolve_rollout_lineage_for_history_page(params.thread_id)
+        .await?;
+    for segment in lineage.segments() {
+        super::super::thread_history_materialization::materialize_missing(store, segment).await?;
+    }
     let pool = store.thread_history_db().await?;
     let cursor = params
         .cursor
@@ -95,7 +102,18 @@ pub(in crate::local) async fn list_timeline(
             .map(|value| sqlite_integer(value, "rollout ordinal"))
             .transpose()?
             .unwrap_or(i64::MAX);
-        let segment_rows = sqlx::query_as::<_, (i64, i64, String, Option<String>, String)>(
+        let segment_rows = sqlx::query_as::<
+            _,
+            (
+                i64,
+                i64,
+                String,
+                Option<String>,
+                String,
+                Option<i64>,
+                Option<i64>,
+            ),
+        >(
             r#"
 WITH starts AS (
 SELECT rollout_ordinal, 0 AS kind, turn_id AS id, turn_id,
@@ -107,7 +125,7 @@ WHERE thread_id = ?1 AND rollout_ordinal >= ?2
   AND (rollout_ordinal, 0, turn_id) < (?4, ?5, ?6)
 ORDER BY rollout_ordinal DESC, turn_id DESC LIMIT ?7
 ), items AS (
-SELECT rollout_ordinal, 1 AS kind, item_id AS id, turn_id, item_json
+SELECT rollout_ordinal, 1 AS kind, item_id AS id, turn_id, item_json, started_at_ms, completed_at_ms
 FROM thread_items
 WHERE thread_id = ?1 AND rollout_ordinal >= ?2
   AND rollout_ordinal < ?3 AND rollout_ordinal <= ?4
@@ -117,6 +135,7 @@ ORDER BY rollout_ordinal DESC, item_id DESC LIMIT ?7
 SELECT rollout_ordinal, 2 AS kind, item_id AS id, NULL AS turn_id, item_json
 FROM thread_realtime_items
 WHERE thread_id = ?1 AND rollout_ordinal >= ?2
+  AND item_type NOT IN ('turn_input_accepted', 'session_input_saved')
   AND rollout_ordinal < ?3 AND rollout_ordinal <= ?4
   AND (rollout_ordinal, 2, item_id) < (?4, ?5, ?6)
 ORDER BY rollout_ordinal DESC, item_id DESC LIMIT ?7
@@ -132,10 +151,10 @@ WHERE thread_id = ?1 AND rollout_end_ordinal >= ?2
   AND (rollout_end_ordinal, 3, turn_id) < (?4, ?5, ?6)
 ORDER BY rollout_end_ordinal DESC, turn_id DESC LIMIT ?7
 )
-SELECT * FROM starts
+SELECT *, NULL, NULL FROM starts
 UNION ALL SELECT * FROM items
-UNION ALL SELECT * FROM realtime
-UNION ALL SELECT * FROM ends
+UNION ALL SELECT *, NULL, NULL FROM realtime
+UNION ALL SELECT *, NULL, NULL FROM ends
 ORDER BY rollout_ordinal DESC, kind DESC, id DESC
 LIMIT ?7
             "#,
@@ -151,18 +170,23 @@ LIMIT ?7
         .await
         .map_err(thread_history_error)?;
 
-        for (position, kind, _id, turn_id, item_json) in segment_rows {
+        for (position, kind, _id, turn_id, item_json, started_at_ms, completed_at_ms) in
+            segment_rows
+        {
             let position = u64::try_from(position).map_err(thread_history_error)?;
             rows.push(match kind {
                 0 | 3 => serde_json::from_str::<ThreadTimelineEntry>(&item_json)
                     .map_err(thread_history_error)?,
                 1 => ThreadTimelineEntry::Item {
                     position,
-                    turn_id: turn_id.ok_or_else(|| thread_history_error("missing turn ID"))?,
-                    item: Box::new(
-                        serde_json::from_str::<ThreadItem>(&item_json)
-                            .map_err(thread_history_error)?,
-                    ),
+                    turn_id: turn_id.ok_or_else(|| {
+                        thread_history_error(std::io::Error::other("missing turn ID"))
+                    })?,
+                    item: Box::new(ThreadItem::new(
+                        serde_json::from_str(&item_json).map_err(thread_history_error)?,
+                        started_at_ms,
+                        completed_at_ms,
+                    )),
                 },
                 2 => ThreadTimelineEntry::Realtime {
                     position,
@@ -170,7 +194,11 @@ LIMIT ?7
                         .map_err(thread_history_error)?
                         .into(),
                 },
-                _ => return Err(thread_history_error("invalid timeline entry kind")),
+                _ => {
+                    return Err(thread_history_error(std::io::Error::other(
+                        "invalid timeline entry kind",
+                    )));
+                }
             });
         }
     }
@@ -237,6 +265,18 @@ LIMIT 1
         }
     }
 
+    hydrate_projected_payloads(
+        store,
+        &lineage,
+        rows.iter_mut().filter_map(|entry| match entry {
+            ThreadTimelineEntry::Item { position, item, .. } => {
+                Some((Some(*position), &mut item.payload))
+            }
+            _ => None,
+        }),
+        ImageHydration::Eager,
+    )
+    .await?;
     rows.reverse();
     Ok(TimelinePage {
         items: rows,

@@ -4,8 +4,11 @@ use codex_config::types::McpServerTransportConfig;
 use codex_core::StartThreadOptions;
 use codex_core::TurnInputRequest;
 use codex_core::config::Config;
+use codex_environment_id::EnvironmentIdPair;
+use codex_environment_id::RegisteredEnvironmentId;
 use codex_extension_api::ExtensionRegistryBuilder;
 use codex_features::Feature;
+use codex_history::InitialHistory;
 use codex_history::RolloutItem;
 use codex_history::RolloutLine;
 use codex_login::CodexAuth;
@@ -27,7 +30,9 @@ use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::UserMessageEvent;
+use codex_protocol::protocol::WorldStateItem;
 use codex_protocol::user_input::UserInput;
+use codex_state::SessionModelIdMapping;
 use codex_thread_store::ThreadMetadataPatch;
 use codex_web_search_extension::install as install_web_search_extension;
 use core_test_support::responses;
@@ -40,7 +45,7 @@ use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::start_mock_server;
 use core_test_support::skip_if_no_network;
 use core_test_support::stdio_server_bin;
-use core_test_support::test_codex::local_selections;
+use core_test_support::test_codex::local_requests;
 use core_test_support::test_codex::test_codex;
 use core_test_support::test_codex::turn_permission_fields;
 use core_test_support::wait_for_event;
@@ -58,6 +63,230 @@ use wiremock::Mock;
 use wiremock::ResponseTemplate;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn thread_creator_survives_resume_and_forks_use_current_auth() -> Result<()> {
+    use base64::Engine;
+
+    let server = start_mock_server().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_raw(
+                    responses::sse(vec![ev_response_created("resp"), ev_completed("resp")]),
+                    "text/event-stream",
+                ),
+        )
+        .mount(&server)
+        .await;
+    let chatgpt_auth = |user_id: &str, account_id: &str| {
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            json!({"https://api.openai.com/auth": {"chatgpt_user_id": user_id}}).to_string(),
+        );
+        CodexAuth::from_external_chatgpt_tokens(
+            &format!("e30.{claims}.sig"),
+            account_id,
+            /*chatgpt_plan_type*/ None,
+        )
+    };
+    for auth in [
+        chatgpt_auth("creator-user", "creator-account")?,
+        CodexAuth::from_api_key("test"),
+    ] {
+        let expected_creator = (auth.get_chatgpt_user_id(), auth.get_account_id());
+        let mut builder = test_codex().with_auth(auth).with_config(|config| {
+            config
+                .features
+                .enable(Feature::Sqlite)
+                .expect("enable SQLite");
+        });
+        let test = builder.build_with_auto_env(&server).await?;
+        test.submit_turn("persist creator").await?;
+        let thread_id = test.session_configured.thread_id;
+        let rollout_path = test.codex.rollout_path().expect("rollout path");
+        test.codex.shutdown_and_wait().await?;
+        let meta = codex_rollout::read_session_meta_line(&rollout_path)
+            .await?
+            .meta;
+        let stored = test
+            .codex
+            .state_db()
+            .expect("SQLite")
+            .get_thread(thread_id)
+            .await?
+            .expect("thread");
+        assert_eq!(
+            (meta.creator_user_id, meta.creator_account_id),
+            expected_creator
+        );
+        assert_eq!(
+            (stored.creator_user_id, stored.creator_account_id),
+            expected_creator
+        );
+
+        let mut resume_builder = test_codex()
+            .with_auth(chatgpt_auth("resuming-user", "resuming-account")?)
+            .with_config(|config| {
+                config
+                    .features
+                    .enable(Feature::Sqlite)
+                    .expect("enable SQLite");
+            });
+        let resumed = resume_builder
+            .resume(&server, test.home.clone(), rollout_path.clone())
+            .await?;
+        resumed.submit_turn("resume under another account").await?;
+        resumed.codex.shutdown_and_wait().await?;
+        let meta = codex_rollout::read_session_meta_line(&rollout_path)
+            .await?
+            .meta;
+        let stored = resumed
+            .codex
+            .state_db()
+            .expect("SQLite")
+            .get_thread(thread_id)
+            .await?
+            .expect("thread");
+        assert_eq!(
+            (meta.creator_user_id, meta.creator_account_id),
+            expected_creator
+        );
+        assert_eq!(
+            (stored.creator_user_id, stored.creator_account_id),
+            expected_creator
+        );
+
+        let fork = resumed
+            .thread_manager
+            .fork_legacy_thread(
+                codex_core::ForkSnapshot::Interrupted,
+                StartThreadOptions::new(resumed.config.clone()),
+                rollout_path,
+            )
+            .await?;
+        fork.thread
+            .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+                text: "persist fork".to_string(),
+                text_elements: Vec::new(),
+            }]))
+            .await?;
+        wait_for_event(&fork.thread, |event| {
+            matches!(event, EventMsg::TurnComplete(_))
+        })
+        .await;
+        let fork_path = fork.thread.rollout_path().expect("fork rollout");
+        fork.thread.shutdown_and_wait().await?;
+        let meta = codex_rollout::read_session_meta_line(&fork_path)
+            .await?
+            .meta;
+        let stored = fork
+            .thread
+            .state_db()
+            .expect("SQLite")
+            .get_thread(fork.thread_id)
+            .await?
+            .expect("fork");
+        let expected_fork = (
+            Some("resuming-user".to_string()),
+            Some("resuming-account".to_string()),
+        );
+        assert_eq!(
+            (meta.creator_user_id, meta.creator_account_id),
+            expected_fork
+        );
+        assert_eq!(
+            (stored.creator_user_id, stored.creator_account_id),
+            expected_fork
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_preserves_short_environment_ids_and_records_the_step_names() -> Result<()> {
+    let server = start_mock_server().await;
+    mount_sse_once(
+        &server,
+        responses::sse(vec![ev_response_created("resp"), ev_completed("resp")]),
+    )
+    .await;
+    let mut test = test_codex()
+        .with_config(|config| {
+            config.features.enable(Feature::Sqlite).unwrap();
+        })
+        .build_with_auto_env(&server)
+        .await?;
+
+    // Simulate a saved session while new roots still default to registered names.
+    let source = SessionMeta {
+        short_environment_ids: true,
+        ..SessionMeta::default()
+    };
+    let mapping = SessionModelIdMapping::new(
+        source.session_id,
+        Ok(test.codex.state_db().expect("SQLite")),
+    )
+    .start_short_environment_ids()
+    .await?;
+    let registered = test.codex.environment_selections().await[0]
+        .environment_id
+        .clone();
+    let pair: EnvironmentIdPair = mapping
+        .get_or_assign(RegisteredEnvironmentId::new(&registered))
+        .await?;
+    let mut options = test.start_thread_options().await;
+    options.initial_history =
+        InitialHistory::Forked(vec![RolloutItem::SessionMeta(Box::new(SessionMetaLine {
+            meta: source,
+            git: None,
+        }))]);
+    test.codex = test.thread_manager.start_thread(options).await?.thread;
+    test.submit_turn("use the inherited environment").await?;
+    let path = test.codex.rollout_path().expect("fork rollout");
+    test.codex.shutdown_and_wait().await?;
+
+    let (mut items, _, _) = codex_rollout::RolloutRecorder::load_rollout_items(&path).await?;
+    assert!(
+        matches!(items.first(), Some(RolloutItem::SessionMeta(line)) if line.meta.short_environment_ids)
+    );
+    // An older client can remove the unknown checkpoint with a merge patch. Earlier
+    // assignments must still be checked, even after the deletion.
+    items.push(RolloutItem::WorldState(WorldStateItem::patch(
+        [("model_ids".to_string(), json!(null))]
+            .into_iter()
+            .collect(),
+    )));
+    let mut options = test.start_thread_options().await;
+    options.initial_history = InitialHistory::Forked(items.clone());
+    let fork = test.thread_manager.start_thread(options).await?;
+    fork.thread.shutdown_and_wait().await?;
+
+    let published = items
+        .iter_mut()
+        .find_map(|item| match item {
+            RolloutItem::WorldState(state) => state.state.get_mut("model_ids"),
+            _ => None,
+        })
+        .expect("saved environment names");
+    assert_eq!(
+        *published,
+        json!({"environments": { (registered): pair.model() }})
+    );
+
+    // A saved reference must never assign its alias to a different registration.
+    published["environments"] = json!({"other": pair.model()});
+    let mut options = test.start_thread_options().await;
+    options.initial_history = InitialHistory::Forked(items);
+    let Err(error) = test.thread_manager.start_thread(options).await else {
+        panic!("accepted conflicting saved names");
+    };
+    assert!(
+        error.to_string().contains("saved environment ID"),
+        "{error}"
+    );
+    Ok(())
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_thread_is_recorded_in_state_db() -> Result<()> {
@@ -204,6 +433,7 @@ async fn resume_restores_dynamic_tools_from_rollout_with_sqlite_enabled() -> Res
                 name: tool_name.to_string(),
                 description: tool_description.to_string(),
                 input_schema: input_schema.clone(),
+                output_schema: None,
                 defer_loading: false,
             },
         )],
@@ -219,6 +449,7 @@ async fn resume_restores_dynamic_tools_from_rollout_with_sqlite_enabled() -> Res
         .thread_manager
         .start_thread(StartThreadOptions {
             dynamic_tools: vec![dynamic_tool],
+            history_mode: Some(codex_protocol::protocol::ThreadHistoryMode::Legacy),
             ..StartThreadOptions::new(base_test.config.clone())
         })
         .await?;
@@ -312,7 +543,10 @@ async fn resume_restores_legacy_dynamic_tools_from_rollout_with_sqlite_enabled()
     let base_test = builder.build(&server).await?;
     let started = base_test
         .thread_manager
-        .start_thread(StartThreadOptions::new(base_test.config.clone()))
+        .start_thread(StartThreadOptions {
+            history_mode: Some(codex_protocol::protocol::ThreadHistoryMode::Legacy),
+            ..StartThreadOptions::new(base_test.config.clone())
+        })
         .await?;
     let rollout_path = started
         .session_configured
@@ -414,6 +648,10 @@ async fn backfill_scans_existing_rollouts() -> Result<()> {
             fs::create_dir_all(parent).expect("should create rollout directory");
             let session_meta_line = SessionMetaLine {
                 meta: SessionMeta {
+                    account_scoped: false,
+                    attached_thread: false,
+                    creator_user_id: None,
+                    creator_account_id: None,
                     session_id: thread_id.into(),
                     id: thread_id,
                     forked_from_id: None,
@@ -421,6 +659,7 @@ async fn backfill_scans_existing_rollouts() -> Result<()> {
                     parent_thread_id: None,
                     timestamp: "2026-01-27T12:00:00Z".to_string(),
                     cwd: codex_home.to_path_buf(),
+                    runtime_workspace_roots: None,
                     originator: "test".to_string(),
                     cli_version: "test".to_string(),
                     source: SessionSource::default(),
@@ -437,6 +676,7 @@ async fn backfill_scans_existing_rollouts() -> Result<()> {
                     history_base: None,
                     subagent_history_start_ordinal: None,
                     multi_agent_version: None,
+                    short_environment_ids: false,
                     context_window: None,
                 },
                 git: None,
@@ -446,7 +686,7 @@ async fn backfill_scans_existing_rollouts() -> Result<()> {
                 RolloutLine {
                     timestamp: "2026-01-27T12:00:00Z".to_string(),
                     ordinal: None,
-                    item: RolloutItem::SessionMeta(session_meta_line),
+                    item: RolloutItem::SessionMeta(Box::new(session_meta_line)),
                 },
                 RolloutLine {
                     timestamp: "2026-01-27T12:00:01Z".to_string(),
@@ -736,9 +976,12 @@ async fn mcp_call_marks_thread_memory_mode_polluted_when_configured() -> Result<
                 environment_id: "local".to_string(),
                 enabled: true,
                 required: false,
+                startup_readiness: Default::default(),
                 supports_parallel_tool_calls: false,
+                tool_input_schema_max_bytes: None,
                 omit_tools_from: None,
                 disabled_reason: None,
+                upstream_url: None,
                 startup_timeout_sec: Some(Duration::from_secs(10)),
                 tool_timeout_sec: None,
                 default_tools_approval_mode: None,
@@ -770,7 +1013,7 @@ async fn mcp_call_marks_thread_memory_mode_polluted_when_configured() -> Result<
                 text_elements: Vec::new(),
             }])
             .with_thread_settings(ThreadSettingsOverrides {
-                environments: Some(local_selections(cwd)),
+                environments: Some(local_requests(cwd)),
                 approval_policy: Some(AskForApproval::Never),
                 sandbox_policy: Some(sandbox_policy),
                 permission_profile,
@@ -845,7 +1088,8 @@ async fn tool_call_logs_include_thread_id() -> Result<()> {
 
     test.submit_turn("run a shell command").await?;
 
-    let log_db_layer = codex_state::log_db::start(db.clone());
+    let log_db_layer =
+        codex_state::log_db::start(db.clone(), Arc::new(codex_feedback::CodexFeedback::new()));
     let subscriber = tracing_subscriber::registry().with(log_db_layer.clone());
     let dispatch = tracing::Dispatch::new(subscriber);
     tracing::dispatcher::with_default(&dispatch, || {
@@ -854,6 +1098,10 @@ async fn tool_call_logs_include_thread_id() -> Result<()> {
         tracing::info!("ToolCall: exec_command {{\"cmd\":\"echo hello\"}}");
     });
     log_db_layer.flush().await;
+
+    let logs_path = test.config.sqlite.home().join("logs_2.sqlite");
+    assert_eq!(db.sqlite().logs_db_path(), logs_path);
+    assert!(logs_path.is_file());
 
     let mut found = None;
     for _ in 0..80 {

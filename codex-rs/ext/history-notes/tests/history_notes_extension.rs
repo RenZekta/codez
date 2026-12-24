@@ -7,7 +7,6 @@ use codex_core::config::TokenBudgetConfig;
 use codex_extension_api::ContentItemKind;
 use codex_extension_api::ConversationHistory;
 use codex_extension_api::ExtensionData;
-use codex_extension_api::ExtensionRegistry;
 use codex_extension_api::ExtensionRegistryBuilder;
 use codex_extension_api::NoopTurnItemEmitter;
 use codex_extension_api::PromptFragment;
@@ -15,10 +14,11 @@ use codex_extension_api::PromptSlot;
 use codex_extension_api::ThreadStartInput;
 use codex_extension_api::ToolCall;
 use codex_extension_api::ToolCallSource;
-use codex_extension_api::ToolExecutor;
 use codex_extension_api::ToolName;
 use codex_extension_api::ToolPayload;
 use codex_history_notes_extension::install;
+use codex_http_client::DestinationPolicy;
+use codex_http_client::NetworkPolicyController;
 use codex_login::AuthHeaders;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
@@ -27,6 +27,8 @@ use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ResponseInputItem;
+use codex_protocol::openai_models::NotesToolMessages;
+use codex_protocol::openai_models::ToolMessage;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::TruncationPolicy;
@@ -73,6 +75,12 @@ async fn installed_extension_exposes_and_invokes_history_notes_tools() -> TestRe
         use_history_notes_extension: true,
         ..TokenBudgetConfig::default()
     });
+    let controller = NetworkPolicyController::default();
+    config.application_network_policy = controller.policy();
+    assert!(controller.publish(
+        controller.policy().revision(),
+        DestinationPolicy::Unrestricted
+    ));
 
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -109,7 +117,31 @@ async fn installed_extension_exposes_and_invokes_history_notes_tools() -> TestRe
             .await;
     }
 
-    let tools = exposed_tools(&registry, &session_store, &thread_store);
+    let tools_for_step = |step: &ExtensionData| {
+        registry.tool_contributors()[0].tools_for_step(&session_store, &thread_store, step)
+    };
+    let mut disabled_config = config.clone();
+    disabled_config.token_budget = None;
+    let disabled_step = ExtensionData::new("disabled-step");
+    disabled_step.insert(disabled_config.clone());
+    let unconfigured_step = ExtensionData::new("unconfigured-step");
+    for step in [&disabled_step, &unconfigured_step] {
+        assert!(tools_for_step(step).is_empty());
+        assert!(
+            registry.context_contributors()[0]
+                .contribute_thread_context(&session_store, &thread_store, step)
+                .await
+                .is_empty()
+        );
+    }
+
+    // A later thread config change must not disable an already captured step.
+    let step_store = ExtensionData::new("step-1");
+    step_store.insert(config.clone());
+    for contributor in registry.config_contributors() {
+        contributor.on_config_changed(&session_store, &thread_store, &config, &disabled_config);
+    }
+    let tools = tools_for_step(&step_store);
     assert_eq!(
         tools
             .iter()
@@ -128,14 +160,53 @@ async fn installed_extension_exposes_and_invokes_history_notes_tools() -> TestRe
         ]
     );
 
+    // Existing executors retain the catalog snapshot selected for their step.
+    let mut messages = NotesToolMessages {
+        read_file: Some(ToolMessage {
+            description: Some("Catalog read instructions".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    step_store.insert(messages.clone());
+    let catalog_tools = tools_for_step(&step_store);
+    let captured_tool = catalog_tools
+        .iter()
+        .find(|tool| tool.tool_name() == ToolName::namespaced("notes", "read_file"))
+        .expect("notes.read_file should be exposed");
+    let captured_spec = captured_tool.spec();
+    messages.read_file.as_mut().expect("read_file").description = Some("".into());
+    step_store.insert(messages);
+    let next_tools = tools_for_step(&step_store);
+    assert_ne!(
+        next_tools
+            .iter()
+            .find(|tool| tool.tool_name() == ToolName::namespaced("notes", "read_file"))
+            .expect("notes.read_file should be exposed")
+            .spec(),
+        captured_spec
+    );
+    assert_eq!(captured_tool.spec(), captured_spec);
+
     let read_file = tools
         .iter()
         .find(|tool| tool.tool_name() == ToolName::namespaced("notes", "read_file"))
         .expect("notes.read_file should be exposed");
     let call = tool_call(
         ToolName::namespaced("notes", "read_file"),
-        json!({"path": "notes.md"}),
+        json!({
+            "path": "notes.md",
+            "future_catalog_parameter": 42,
+        }),
     );
+    // A running cell cannot use an old definition after the catalog opts out.
+    assert!(!read_file.exposure().is_available_in_code_mode());
+    let mut nested = call.clone();
+    nested.source = ToolCallSource::CodeMode {
+        cell_id: "cell".into(),
+        runtime_tool_call_id: "read".into(),
+    };
+    assert!(read_file.handle(nested).await.is_err());
     let output = read_file.handle(call.clone()).await?;
     let ResponseInputItem::FunctionCallOutput { output, .. } =
         output.to_response_item(&call.call_id, &call.payload)
@@ -153,14 +224,15 @@ async fn installed_extension_exposes_and_invokes_history_notes_tools() -> TestRe
     );
 
     let hints = registry.context_contributors()[0]
-        .contribute_thread_context(&session_store, &thread_store)
+        .contribute_thread_context(&session_store, &thread_store, &step_store)
         .await;
     assert_eq!(
         hints,
-        vec![PromptFragment::new(
+        vec![PromptFragment::tool(
             PromptSlot::ContextWindow,
             THREAD_HINT,
             ContentItemKind("notes.thread_hint".to_string()),
+            "notes".to_string(),
         )]
     );
 
@@ -170,6 +242,7 @@ async fn installed_extension_exposes_and_invokes_history_notes_tools() -> TestRe
         serde_json::from_slice::<serde_json::Value>(&requests[0].body)?,
         json!({
             "path": "notes.md",
+            "future_catalog_parameter": 42,
             "context": {
                 "session_id": "session-123",
                 "current_agent_name": "/root/worker",
@@ -290,7 +363,7 @@ async fn installed_extension_exposes_and_invokes_history_notes_tools() -> TestRe
         );
     }
 
-    // Plaintext backend responses must keep attachments out of text and logs too.
+    // The model receives the text and images. Logs and hooks receive null.
     server.reset().await;
     let text_result = json!({"content": "look: [image 1]", "n_chars": 15, "next_offset_chars": 15});
     let mut response = text_result.clone();
@@ -310,7 +383,11 @@ async fn installed_extension_exposes_and_invokes_history_notes_tools() -> TestRe
         .expect("history.read_item");
     let call = tool_call(tool_name, json!({"window_id": "window", "item_id": "item"}));
     let output = read_item.handle(call.clone()).await?;
-    assert_eq!(output.log_output(), text_result.to_string());
+    assert_eq!(output.log_output(), "null");
+    assert_eq!(
+        output.post_tool_use_response(&call.call_id, &call.payload),
+        Some(serde_json::Value::Null)
+    );
     assert_eq!(
         serde_json::to_value(output.to_response_item(&call.call_id, &call.payload))?,
         json!({
@@ -336,22 +413,30 @@ async fn installed_extension_exposes_and_invokes_history_notes_tools() -> TestRe
             .await;
         assert!(
             registry.context_contributors()[0]
-                .contribute_thread_context(&session_store, &thread_store)
+                .contribute_thread_context(&session_store, &thread_store, &step_store)
                 .await
                 .is_empty()
         );
     }
 
-    let mut disabled_config = config.clone();
-    disabled_config.token_budget = None;
-    for contributor in registry.config_contributors() {
-        contributor.on_config_changed(&session_store, &thread_store, &config, &disabled_config);
-    }
-    assert!(exposed_tools(&registry, &session_store, &thread_store).is_empty());
+    server.reset().await;
+    assert!(controller.publish(
+        controller.policy().revision(),
+        DestinationPolicy::Restricted {
+            allowed_hosts: Default::default(),
+        },
+    ));
     assert!(
         registry.context_contributors()[0]
-            .contribute_thread_context(&session_store, &thread_store)
+            .contribute_thread_context(&session_store, &thread_store, &step_store)
             .await
+            .is_empty()
+    );
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("recorded requests")
             .is_empty()
     );
 
@@ -403,22 +488,16 @@ async fn history_notes_require_an_openai_provider_and_codex_backend_auth() -> Te
                 .await;
         }
 
-        assert!(exposed_tools(&registry, &session_store, &thread_store).is_empty());
+        let step = ExtensionData::new("enabled-step");
+        step.insert(config.clone());
+        assert!(
+            registry.tool_contributors()[0]
+                .tools_for_step(&session_store, &thread_store, &step)
+                .is_empty()
+        );
     }
 
     Ok(())
-}
-
-fn exposed_tools(
-    registry: &ExtensionRegistry<Config>,
-    session_store: &ExtensionData,
-    thread_store: &ExtensionData,
-) -> Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> {
-    registry
-        .tool_contributors()
-        .iter()
-        .flat_map(|contributor| contributor.tools(session_store, thread_store))
-        .collect()
 }
 
 fn tool_call(tool_name: ToolName, arguments: serde_json::Value) -> ToolCall<'static> {
@@ -432,6 +511,8 @@ fn tool_call(tool_name: ToolName, arguments: serde_json::Value) -> ToolCall<'sta
         source: ToolCallSource::Direct,
         conversation_history: ConversationHistory::default(),
         turn_item_emitter: Arc::new(NoopTurnItemEmitter),
+        attachment_store: codex_core::passthrough_image_store(),
+        ephemeral: false,
         environments: Vec::new(),
         payload: ToolPayload::Function {
             arguments: arguments.to_string(),

@@ -1,17 +1,22 @@
 use super::*;
 use codex_backend_client::ApiKeyResponseCost;
+use codex_config::types::OtelExporterKind;
 use codex_core::config::ConfigBuilder;
 use codex_login::AuthCredentialsStoreMode;
 use codex_login::AuthKeyringBackendKind;
 use codex_login::CodexAuth;
 use codex_login::login_with_api_key;
+use codex_model_provider::create_model_provider;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_otel::TelemetryAuthMode;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::TurnStartedEvent;
 use pretty_assertions::assert_eq;
 use tempfile::TempDir;
+use test_case::test_case;
 use tokio::time::timeout;
+use tracing::instrument::WithSubscriber;
+use tracing_subscriber::layer::SubscriberExt;
 use wiremock::Mock;
 use wiremock::MockServer;
 use wiremock::ResponseTemplate;
@@ -20,6 +25,9 @@ use wiremock::matchers::method;
 use wiremock::matchers::path;
 
 const TURN_COST_PATH: &str = "/v1/analytics/codex/turn-costs";
+
+#[path = "turn_cost_worker_chatgpt_tests.rs"]
+mod chatgpt;
 
 #[tokio::test]
 async fn worker_starts_with_otlp_metrics_exporter_without_log_exporter() {
@@ -47,7 +55,7 @@ async fn worker_starts_with_otlp_metrics_exporter_without_log_exporter() {
     };
     let auth_manager = AuthManager::from_auth_for_testing(CodexAuth::from_api_key("sk-test"));
 
-    let worker = TurnCostWorker::spawn(Arc::new(config), auth_manager)
+    let worker = TurnCostWorker::spawn(Arc::new(config), auth_manager, /*runtime_auth*/ None)
         .expect("OTLP metrics exporter should enable turn-cost collection");
     wait_for_request_count(&server, /*expected*/ 1).await;
     worker.shutdown();
@@ -82,7 +90,10 @@ async fn handle_observes_only_matching_model_provider() {
     let event = Event {
         id: "turn-1".to_string(),
         msg: EventMsg::TurnStarted(TurnStartedEvent {
+            turn_attribution: None,
             turn_id: "turn-1".to_string(),
+            client_turn_id: None,
+            root_turn_id: None,
             trace_id: None,
             started_at: None,
             model_context_window: None,
@@ -200,6 +211,7 @@ async fn custom_provider_auth_failure_retries_without_auth_changes() {
         config: Arc::new(config),
         backend,
         turns: HashMap::new(),
+        runtime_auth: None,
     };
     assert_eq!(
         runtime.probe_backend().await,
@@ -218,16 +230,24 @@ async fn custom_provider_auth_failure_retries_without_auth_changes() {
     server.verify().await;
 }
 
+#[test_case(CodexAuth::create_dummy_chatgpt_auth_for_testing(), None; "chatgpt login")]
+#[test_case(
+    CodexAuth::from_api_key("sk-test"),
+    Some("credential_export = { command = 'unused-gateway-test-command' }\nopenai_delivery = { kind = 'header', name = 'x-inference-auth' }");
+    "forwarded credentials"
+)]
 #[tokio::test]
-async fn custom_provider_does_not_send_chatgpt_auth_for_turn_costs() {
+async fn custom_provider_skips_turn_costs_for_unsupported_auth(
+    auth: CodexAuth,
+    gateway_settings: Option<&str>,
+) {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/analytics/codex/turn-costs"))
         .respond_with(ResponseTemplate::new(500))
         .mount(&server)
         .await;
-    let auth_manager =
-        AuthManager::from_auth_for_testing(CodexAuth::create_dummy_chatgpt_auth_for_testing());
+    let auth_manager = AuthManager::from_auth_for_testing(auth);
     let codex_home = TempDir::new().expect("temporary Codex home");
     let mut config = ConfigBuilder::default()
         .codex_home(codex_home.path().to_path_buf())
@@ -238,6 +258,8 @@ async fn custom_provider_does_not_send_chatgpt_auth_for_turn_costs() {
         name: "custom-provider".to_string(),
         base_url: Some(server.uri()),
         requires_openai_auth: true,
+        gateway_oauth: gateway_settings
+            .map(|settings| toml::from_str(settings).expect("test gateway configuration")),
         ..Default::default()
     };
     let backend = TurnCostBackend::ModelProvider(create_model_provider(
@@ -248,6 +270,7 @@ async fn custom_provider_does_not_send_chatgpt_auth_for_turn_costs() {
         config: Arc::new(config),
         backend,
         turns: HashMap::new(),
+        runtime_auth: None,
     };
 
     assert_eq!(runtime.probe_backend().await, BackendAvailability::Disabled);
@@ -308,7 +331,9 @@ async fn priced_cost_uses_telemetry_captured_before_thread_removal() {
     runtime.record_observation(TurnCostObservation {
         thread_id,
         turn_id: turn_id.to_string(),
-        kind: TurnCostObservationKind::ResponseCompleted,
+        kind: TurnCostObservationKind::ResponseCompleted {
+            response_id: "resp-one".to_string(),
+        },
     });
     runtime.record_observation(TurnCostObservation {
         thread_id,
@@ -316,7 +341,7 @@ async fn priced_cost_uses_telemetry_captured_before_thread_removal() {
         kind: TurnCostObservationKind::Finished { interrupted: false },
     });
 
-    runtime.process_api_key_cost(
+    runtime.process_turn_cost(
         turn_id,
         &ApiKeyTurnCost {
             turn_id: turn_id.to_string(),
@@ -346,7 +371,7 @@ async fn priced_cost_waits_for_every_response_when_response_costs_are_available(
         TurnCostEntry {
             thread_id,
             session_telemetry: test_session_telemetry(thread_id),
-            expected_response_count: 2,
+            expected_response_ids: HashSet::from(["resp-one".to_string(), "resp-two".to_string()]),
             status: TurnCostStatus::Completed,
             next_poll_at: Instant::now(),
             attempt_count: 0,
@@ -366,7 +391,7 @@ async fn priced_cost_waits_for_every_response_when_response_costs_are_available(
         speed: Some("fast".to_string()),
         reasoning_effort: Some("high".to_string()),
     };
-    runtime.process_api_key_cost(turn_id, &cost);
+    runtime.process_turn_cost(turn_id, &cost);
 
     let entry = runtime.turns.get(turn_id).expect("turn remains tracked");
     assert_eq!(entry.attempt_count, 1);
@@ -379,7 +404,7 @@ async fn priced_cost_waits_for_every_response_when_response_costs_are_available(
             response_id: "resp-two".to_string(),
             total_usd: "0.50".to_string(),
         });
-    runtime.process_api_key_cost(turn_id, &cost);
+    runtime.process_turn_cost(turn_id, &cost);
 
     assert_eq!(runtime.turns.len(), 0);
 }
@@ -392,11 +417,12 @@ async fn test_runtime(server: &MockServer, auth_manager: Arc<AuthManager>) -> Wo
         .await
         .expect("test config");
     config.chatgpt_base_url = server.uri();
-    let backend = TurnCostBackend::OpenAiApiKey(Arc::clone(&auth_manager));
+    let backend = TurnCostBackend::OpenAi(Arc::clone(&auth_manager));
     WorkerRuntime {
         config: Arc::new(config),
         backend,
         turns: HashMap::new(),
+        runtime_auth: None,
     }
 }
 
@@ -443,3 +469,51 @@ async fn wait_for_request_count(server: &MockServer, expected: usize) {
     .await
     .expect("timed out waiting for turn-cost request");
 }
+
+#[test_case(500; "HTTP failure")]
+#[test_case(200; "decode failure")]
+#[tokio::test]
+async fn turn_cost_failures_do_not_log_response_bodies(status: u16) {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(TURN_COST_PATH))
+        .respond_with(
+            ResponseTemplate::new(status).set_body_string("private-workspace-response-marker"),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    let mut runtime = test_runtime(
+        &server,
+        AuthManager::from_auth_for_testing(CodexAuth::from_api_key("sk-test")),
+    )
+    .await;
+    let capture = tempfile::NamedTempFile::new().expect("log capture");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(Arc::new(capture.reopen().expect("log writer")))
+        .finish();
+    // A parallel test can first register this callsite without a subscriber.
+    // Keep two dispatchers alive so it cannot globally disable our log capture.
+    let _parallel_dispatch = tracing::Dispatch::new(
+        tracing_subscriber::registry().with(tracing_subscriber::filter::LevelFilter::OFF),
+    );
+    async {
+        assert_eq!(
+            runtime.probe_backend().await,
+            BackendAvailability::RetryProbe
+        );
+        runtime.poll_entries(&["turn-1".to_string()]).await;
+    }
+    .with_subscriber(subscriber)
+    .await;
+    let logs = std::fs::read_to_string(capture.path()).expect("captured logs");
+    assert!(logs.contains("backend availability check failed temporarily"));
+    assert!(logs.contains("failed to query turn costs"));
+    assert!(!logs.contains("private-workspace-response-marker"));
+    server.verify().await;
+}
+
+#[path = "turn_cost_worker_runtime_auth_tests.rs"]
+mod runtime_auth;
